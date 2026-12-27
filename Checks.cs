@@ -120,6 +120,7 @@ static class Checks
             catch (InvalidDataException) { return true; }
             return false;
         }
+        Check(State.FileName == Path.Combine(AppContext.BaseDirectory, "settings.json"));
         var s = new Settings();
         Pool[] Pair(long end, decimal remaining) =>
             [new("a", "A", remaining, end), new("b", "B", remaining, end)];

@@ -4,9 +4,11 @@ Track Codex and Google Antigravity quotas, reset times and notifications from th
 
 ## Install on Windows x64
 
-1. Download [AIQuota-win-x64.zip](https://github.com/madwind/AIQuota/releases/latest/download/AIQuota-win-x64.zip) and extract all three files together.
+1. Download [AIQuota-win-x64.zip](https://github.com/madwind/AIQuota/releases/latest/download/AIQuota-win-x64.zip) and extract all three files together in a writable folder.
 2. Sign in to the official CLIs you use and put them on PATH. AIQuota supports native codex.exe and the Windows x64 npm package layout.
 3. Run `AIQuota.exe`. Keep both DLLs alongside the executable.
+
+AIQuota saves preferences, warm-up activity and notification history in `settings.json` beside `AIQuota.exe`. Keep this file when updating or moving the app. To upgrade from v0.1.0, exit AIQuota and move `%LOCALAPPDATA%\AIQuota\settings.json` next to the executable before starting the new version.
 
 ## Using the overlay
 
@@ -37,7 +39,7 @@ Warm-up runs `codex exec` in an empty temporary directory with a read-only sandb
 - Antigravity uses `agy usage --json` and reads `remaining_fraction` from `command.data.groups[].buckets[]`.
 - AIQuota checks at startup, every minute and sooner if a reset is due. Each successful Codex check also evaluates automatic warm-up when enabled. A reset requires an expired previous timestamp and a new future timestamp. Resets in one query share a notification. AIQuota skips the notification if the history cannot be saved.
 - Failed queries show stale data from the current session when available. Switching CLI accounts may affect reset detection.
-- Settings and notification history live in `%LOCALAPPDATA%\AIQuota\settings.json`. Startup uses the current user's Run registry key. The first toast registers AIQuota.Desktop under the user's AppUserModelId. Windows notification settings and Do Not Disturb may suppress toasts.
+- Optional startup uses the current user's Run registry key. Disable it before moving the app and re-enable it at the new location. The first toast registers AIQuota.Desktop under the user's AppUserModelId. Windows notification settings and Do Not Disturb may suppress toasts.
 
 ## Build and checks
 

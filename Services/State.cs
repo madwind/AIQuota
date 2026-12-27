@@ -4,8 +4,7 @@ namespace AIQuota;
 
 static class State
 {
-    static readonly string FileName = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AIQuota", "settings.json");
+    internal static readonly string FileName = Path.Combine(AppContext.BaseDirectory, "settings.json");
 
     public static Settings Load()
     {
@@ -44,7 +43,6 @@ static class State
     {
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(FileName)!);
             File.WriteAllBytes(FileName + ".tmp", JsonSerializer.SerializeToUtf8Bytes(settings, QuotaJson.Default.Settings));
             File.Move(FileName + ".tmp", FileName, true);
             return true;
