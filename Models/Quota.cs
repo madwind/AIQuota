@@ -1,0 +1,40 @@
+using System.Text.Json.Serialization;
+
+namespace AIQuota;
+
+record Pool(string Id, string Name, decimal Remaining, long? Reset, int? WindowMinutes = null)
+{
+    // Keep the raw deadline for warm-up even while the displayed duration is stationary.
+    public long? FrozenSeconds { get; init; }
+
+    public string Percent => Remaining switch
+    {
+        > 99 and < 100 => ">99%",
+        > 0 and < 1 => "<1%",
+        _ => $"{decimal.Floor(Remaining)}%"
+    };
+}
+
+record Cycle(long? Reset, decimal Remaining, long? Notified);
+record WarmupRun(DateTimeOffset Time, WarmupOptions? Options, string Result);
+class Settings
+{
+    public int? X { get; set; }
+    public int? Y { get; set; }
+    public bool DockRight { get; set; } = true;
+    public bool DockBottom { get; set; } = true;
+    public bool Hidden { get; set; }
+    public bool CodexWarmup { get; set; }
+    public string? AutomaticModel { get; set; }
+    public string? AutomaticEffort { get; set; }
+    public long WarmupUntil { get; set; }
+    public WarmupRun? LastAutomatic { get; set; }
+    public WarmupRun? LastManual { get; set; }
+    public bool Toast { get; set; } = true;
+    public bool Sound { get; set; } = true;
+    public string Theme { get; set; } = "System";
+    public Dictionary<string, Cycle> Cycles { get; set; } = new();
+}
+
+[JsonSerializable(typeof(Settings))]
+partial class QuotaJson : JsonSerializerContext;
