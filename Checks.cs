@@ -12,14 +12,44 @@ static class Checks
     public static void CheckOverlay()
     {
         AppBuilder.Configure<Application>().UseWin32().UseSkia().UseHarfBuzz().SetupWithoutStarting();
+        var usageWindow = new UsageWindow(UsagePeriod.FiveHours);
+        var actions = usageWindow.GetLogicalDescendants().OfType<Button>().ToArray();
+        var rebuildButton = actions.Single(b => Equals(b.Content, "Rebuild…"));
+        var cancelRebuild = actions.Single(b => Equals(b.Content, "Cancel"));
+        rebuildButton.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+        if (cancelRebuild.Parent is not DockPanel { IsVisible: true } prompt)
+            throw new InvalidOperationException("Expected rebuild confirmation");
+        cancelRebuild.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+        if (prompt.IsVisible) throw new InvalidOperationException("Could not cancel rebuild");
+        usageWindow.RenderRows([new(DateTime.Today, DateTime.Today.AddHours(3), new(120, 100, 55, 20, 1), 64, true)]);
+        var usageLabels = usageWindow.GetLogicalDescendants().OfType<TextBlock>().Select(t => t.Text).ToArray();
+        if (!usageLabels.Contains("64%") || !usageLabels.Any(t => t?.Contains("Early?") == true))
+            throw new InvalidOperationException("Missing usage history details");
+        usageWindow.Close();
         var overlay = new Overlay();
         Reading[] readings = [new(new CodexProvider()), new(new AntigravityProvider())];
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        readings[0].UseAccount(new Settings(), "test");
         readings[0].UpdatePools([new("codex/primary/5h", "5h", 100, now + 17970, 300)], now - 30);
+        readings[0].Refreshing = true;
+        overlay.RenderData(readings, new Settings());
+        if (overlay.GetLogicalDescendants().OfType<TextBlock>().Count(t => t.Text == "Refresh") != 1)
+            throw new InvalidOperationException("Expected one provider refresh indicator");
+        Localization.Language = Localization.Chinese;
+        overlay.RenderData(readings, new Settings());
+        var translated = overlay.GetLogicalDescendants().ToArray();
+        if (!translated.OfType<Button>().Any(b => Equals(b.Content, "预热")) ||
+            !translated.OfType<TextBlock>().Any(t => t.Text == "刷新") ||
+            !translated.OfType<TextBlock>().Any(t => t.Text == "5 小时") ||
+            Localization.TranslateStatus(" · Skipped · Save failed") != " · 已跳过 · 保存失败")
+            throw new InvalidOperationException("Chinese quota display failed");
+        Localization.Language = Localization.English;
+        readings[0].Refreshing = false;
         foreach (var (enabled, pending) in new[] { (false, true), (true, true), (true, false), (false, false) })
         {
             overlay.RenderData(readings, new Settings { CodexWarmup = enabled, WarmupUntil = pending ? 0 : now + 60 });
             var labels = overlay.GetLogicalDescendants().OfType<TextBlock>();
+            if (labels.Any(t => t.Text is "Refresh" or "Refreshing…")) throw new InvalidOperationException("Stale refresh indicator");
             var button = overlay.GetLogicalDescendants().OfType<Button>().Single(b => Equals(b.Content, "Warm Up"));
             var color = (button.Background as ISolidColorBrush)?.Color;
             if (pending ? color != Color.Parse("#FFAD32") :
@@ -30,6 +60,18 @@ static class Checks
                 throw new InvalidOperationException("Idle window should hide both times");
             if (labels.Any(t => t.Text == "Auto")) throw new InvalidOperationException("Unexpected Auto badge");
         }
+        readings[0].UpdatePools([new("codex/primary/5h", "5h", 50, now + 3600, 300)], now);
+        foreach (var refreshing in new[] { false, true, false })
+        {
+            readings[0].Refreshing = refreshing;
+            overlay.RenderData(readings, new Settings());
+            overlay.Tick();
+            var title = overlay.GetLogicalDescendants().OfType<TextBlock>().Single(t => t.Text == "Codex");
+            var header = (DockPanel)title.Parent!;
+            var indicator = header.Children.OfType<TextBlock>().Single(t => t != title);
+            if (refreshing ? indicator.Text != "Refresh" : indicator.Text?.Split(':').Length != 3)
+                throw new InvalidOperationException("Expected inline refresh or countdown");
+        }
         var sample = new Reading(new CodexProvider());
         var pool = new Pool("test", "Test", 90, null, 300);
         sample.UpdatePools([pool], now - 20);
@@ -38,8 +80,11 @@ static class Checks
             throw new InvalidOperationException("Missing reset should hide both times");
         pool = pool with { Reset = now + 3600 };
         sample.UpdatePools([pool], now);
+        sample.TokenWindows[pool.Id] = new(12000000, 100, now - 14400);
         overlay.RenderData([sample], new Settings());
         var active = overlay.GetLogicalDescendants().OfType<TextBlock>();
+        if (!active.Any(t => t.Text == "Local tokens") || !active.Any(t => t.Text == "12M"))
+            throw new InvalidOperationException("Missing local token count");
         if (!active.Any(t => t.Text == $"{DateTimeOffset.FromUnixTimeSeconds(now + 3600).ToLocalTime():MM-dd HH:mm}") ||
             active.Any(t => t.Text == "—"))
             throw new InvalidOperationException("Active window should show both times");
@@ -75,6 +120,8 @@ static class Checks
             if (!button.IsEnabled) throw new InvalidOperationException(label);
             button.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
         }
+        if (selectors[1].IsEnabled || !Equals(selectors[1].SelectedItem, "low"))
+            throw new InvalidOperationException("Automatic effort should be selected and locked");
         if (selectors.Length != 2) throw new InvalidOperationException("Expected one pair of selectors");
         if (saves != 0 || controls.OfType<Button>().Any(b => Equals(b.Content, "Save")))
             throw new InvalidOperationException("Unexpected save during setup");
@@ -87,9 +134,46 @@ static class Checks
         if (!prefs.CodexWarmup || prefs.AutomaticModel != "first" || prefs.AutomaticEffort != "medium" ||
             sends != 0 || saves != 4)
             throw new InvalidOperationException("Auto-save did not persist changes independently");
+        readings[0].Refreshing = true;
+        dialog.UpdateState();
+        if (selectors.Any(s => !s.IsEnabled) || !controls.OfType<ToggleSwitch>().Single().IsEnabled ||
+            controls.OfType<TextBlock>().Any(t => t.Text == "Checking quota…"))
+            throw new InvalidOperationException("Quota refresh disrupted warm-up settings");
         Click("Warm Up Now");
         if (submitted != new WarmupOptions("first", "medium") || saves != 4 || sends != 1)
             throw new InvalidOperationException("Unexpected manual warm-up");
+        readings[0].Refreshing = false;
+        var send = controls.OfType<Button>().Single(b => Equals(b.Content, "Warm Up Now"));
+        bool locked = false;
+        readings[0].WarmupChanged += () =>
+        {
+            dialog.UpdateState();
+            if (readings[0].Warming)
+                locked = !send.IsEnabled && selectors.All(s => s.IsEnabled) &&
+                    controls.OfType<ToggleSwitch>().Single().IsEnabled &&
+                    controls.OfType<TextBlock>().Count(t => t.Text?.Contains(readings[0].WarmupHistory[0].Result) == true &&
+                        t.Text.Contains('\n')) == 1;
+        };
+        foreach (var options in new WarmupOptions?[] { null, submitted })
+        {
+            locked = false;
+            using var cancel = new CancellationTokenSource();
+            readings[0].WarmupChanged += cancel.Cancel;
+            readings[0].SendWarmup(new TestProvider(), prefs, (_, _) => { cancel.Cancel(); return true; },
+                cancel.Token, options).GetAwaiter().GetResult();
+            readings[0].WarmupChanged -= cancel.Cancel;
+            if (!locked || !send.IsEnabled || selectors.Any(s => !s.IsEnabled))
+                throw new InvalidOperationException("Warm-up controls did not lock and recover");
+        }
+        readings[0].UpdatePools([new("codex/primary/5h", "5h", 0, now + 60, 300)], now);
+        dialog.UpdateState();
+        if (send.IsEnabled || selectors.Any(s => !s.IsEnabled) || !controls.OfType<ToggleSwitch>().Single().IsEnabled)
+            throw new InvalidOperationException("Empty quota should only block sending");
+        readings[0].UseAccount(prefs, "overlay", [new(DateTimeOffset.Now, submitted, "Completed"), new(DateTimeOffset.Now.AddMinutes(-1), null, "Failed", true)]);
+        dialog.UpdateState();
+        if (!controls.OfType<TextBlock>().Any(t => t.Text?.StartsWith("Manual · ") == true &&
+            t.Text.Contains("first · medium\nCompleted\n\nAutomatic · ") && t.Text.EndsWith("Failed")))
+            throw new InvalidOperationException("Missing recent warm-up activity");
         dialog.Close();
         Console.WriteLine("Overlay checks passed");
     }
@@ -98,14 +182,30 @@ static class Checks
     {
         public string Name => "Test";
         public int Calls;
+        public int Reservations;
+        public bool MissingModel;
+        public bool MissingCli;
+        public TaskCompletionSource? Gate;
         public Task<Pool[]> ReadAsync(CancellationToken token) => throw new NotSupportedException();
-        public bool ReserveWarmup(Settings settings, Pool[] pools, long now) => false;
+        public bool ReserveWarmup(Settings settings, Pool[] pools, long now)
+        {
+            Reservations++;
+            if (!settings.CodexWarmup) return false;
+            settings.WarmupUntil = now + 18000;
+            return true;
+        }
         public Task<WarmupOptions> AutomaticOptions(string? model, string? effort, CancellationToken token) =>
-            Task.FromResult(new WarmupOptions(model!, effort!));
-        public Task WarmupAsync(CancellationToken token, WarmupOptions options) =>
-            ++Calls == 1 && options == new WarmupOptions("test-model", "medium") ||
+            MissingModel ? Task.FromException<WarmupOptions>(new WarmupSelectionUnavailableException()) :
+                Task.FromResult(new WarmupOptions(model!, effort!));
+        public async Task<string> WarmupAsync(CancellationToken token, WarmupOptions options)
+        {
+            if (MissingCli) throw new FileNotFoundException();
+            Calls++;
+            if (Gate != null) { await Gate.Task; return "Different reply"; }
+            return Calls == 1 && options == new WarmupOptions("test-model", "medium") ||
             Calls == 3 && options == new WarmupOptions("automatic-model", "low")
-                ? Task.CompletedTask : Task.FromException(new IOException());
+                ? "OK" : throw new IOException();
+        }
     }
 
     public static async Task Run(bool live)
@@ -120,7 +220,220 @@ static class Checks
             catch (InvalidDataException) { return true; }
             return false;
         }
-        Check(State.FileName == Path.Combine(AppContext.BaseDirectory, "settings.json"));
+        var folder = Directory.CreateTempSubdirectory("AIQuota-check-");
+        var sessions = folder.CreateSubdirectory("sessions");
+        var sessionFile = Path.Combine(sessions.FullName, "test.jsonl");
+        var path = Path.Combine(folder.FullName, "test.log");
+        try
+        {
+            static string Usage(int time, int total) =>
+                "{\"type\":\"event_msg\",\"timestamp\":\"" + DateTimeOffset.FromUnixTimeSeconds(time).ToString("O") +
+                "\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"total_tokens\":" + total + "}}}}\n";
+            var counter = new CodexTokens(folder.FullName);
+            Pool shortPool = new("codex/primary/5h", "5h", 50, 38000, 300);
+            Pool week = new("codex/secondary/7d", "7d", 90, 604800, 10080);
+            Check(Overlay.CodexReset([shortPool, week]) == shortPool.Reset);
+            Check(Overlay.CodexReset([shortPool, week with { Reset = 32000 }]) == 32000);
+            Check(Overlay.CodexReset([shortPool, week with { Remaining = 0 }]) == week.Reset);
+            Check(Overlay.CodexReset([shortPool, week with { Remaining = 0, Reset = null }]) == null);
+            Check(Overlay.CodexReset([shortPool with { FrozenSeconds = 18000 }, week]) == week.Reset);
+            Check(Overlay.CodexReset([]) == null);
+            Dictionary<string, long?> prior = new() { [shortPool.Id] = 20000 };
+            File.WriteAllText(sessionFile, Usage(19999, 100) + new string('x', 130000) + "\n" +
+                Usage(20000, 125) + Usage(20001, 125) + Usage(20002, 150).TrimEnd());
+            var totals = counter.Read([shortPool, week], prior, 20010, default);
+            Check(totals[shortPool.Id] == new TokenWindow(25, 100, 20000));
+            Check(totals[week.Id].Current == 125);
+            File.AppendAllText(sessionFile, "\n" + Usage(20003, 155));
+            Check(counter.Read([shortPool], prior, 20010, default)[shortPool.Id].Current == 55);
+            Check(new CodexTokens(folder.FullName).Read([shortPool], prior, 20010, default)[shortPool.Id].Current == 55);
+            Check(counter.Read([shortPool with { FrozenSeconds = 18000 }], prior, 20010, default)[shortPool.Id].Current == null);
+            Check(Overlay.Compact(12000000) == "12M");
+            using var watcher = new SessionWatcher();
+            watcher.Start(folder.FullName);
+            Check(watcher.Active);
+            var limits = """
+                "rate_limits":{"limit_id":"codex","primary":{"window_minutes":300,"resets_at":38000,"used_percent":55},"secondary":{"window_minutes":10080,"resets_at":604800,"used_percent":13}},
+                """;
+            File.AppendAllText(sessionFile, Usage(20020, 170).Replace("\"info\"", limits + "\"info\""));
+            string[] changes = [];
+            for (var attempt = 0; attempt < 100 && changes.Length == 0; attempt++)
+            {
+                await Task.Delay(25);
+                changes = watcher.Drain();
+            }
+            Check(changes.Contains(sessionFile, StringComparer.OrdinalIgnoreCase));
+            Check(counter.Read([shortPool, week], prior, 20021, default, changes)[shortPool.Id].Current == 70);
+            var stats = counter.History(default);
+            Check(stats.Rows(UsagePeriod.FiveHours) is [{ Tokens.Total: 70, Used: 55 }]);
+            Check(stats.Rows(UsagePeriod.Week) is [{ Tokens.Total: 170, Used: 13 }]);
+            Check(stats.Rows(UsagePeriod.Day).Sum(r => r.Tokens.Total) == 170);
+            Check(stats.Rows(UsagePeriod.Month).Sum(r => r.Tokens.Total) == 170);
+            var split = new UsageHistory([new(20020, 1, 100, new(100, 80, 10, 20, 5)),
+                new(25000, 2, 150, new(50, 30, 5, 20, 2))],
+                [counter.Latest!, new(DateTimeOffset.FromUnixTimeSeconds(25001), new(300, 43000, 99), null)]);
+            Check(split.Rows(UsagePeriod.FiveHours) is [{ Tokens.Total: 50 }, { Early: true, Tokens.Total: 100 }]);
+            var weeklySplit = new UsageHistory([new(20020, 1, 100, new(100, 80, 10, 20, 5)),
+                new(25000, 2, 150, new(50, 30, 5, 20, 2))],
+                [counter.Latest!, new(DateTimeOffset.FromUnixTimeSeconds(25001), null, new(10080, 629800, 99))],
+                [new(10080, 25000, 629800, 26000, 1, null, false)]);
+            Check(weeklySplit.Rows(UsagePeriod.Week) is
+                [{ Tracked: true, Tokens.Total: 50 }, { Tracked: false, Early: true, Tokens.Total: 100 }]);
+            Check(split.Rows(UsagePeriod.Month).Single().Tokens == new TokenCounts(150, 110, 15, 40, 7));
+            var rounded = new UsageHistory([], [counter.Latest!,
+                new(DateTimeOffset.FromUnixTimeSeconds(20025), new(300, 38001, 40), null)]);
+            Check(rounded.Rows(UsagePeriod.FiveHours) is [{ Used: 60, Early: false }]);
+            var boundary = new DateTimeOffset(new DateTime(2025, 2, 1, 0, 0, 0, DateTimeKind.Local)).ToUnixTimeSeconds();
+            using (var batch = new UsageStore(":memory:"))
+            {
+                var first = new LocalSnapshot(DateTimeOffset.FromUnixTimeSeconds(boundary), new(300, 38000, 42), null);
+                var second = new LocalSnapshot(first.Time.AddSeconds(1), null, new(10080, 604800, 85));
+                batch.Save(new FileInfo(sessionFile), 0, default, [], [first, second]);
+                Check(batch.Latest(boundary) == first && batch.Latest(boundary + 1) == second);
+            }
+            var calendar = new UsageHistory([
+                new(boundary - 1, 1, 1, new(1, 1, 0, 0, 0)),
+                new(boundary, 2, 3, new(2, 1, 0, 1, 0)),
+                new(boundary + 1, 3, 6, new(3, 2, 1, 1, 0))
+            ], []);
+            foreach (var period in new[] { UsagePeriod.Day, UsagePeriod.Month })
+                Check(calendar.Rows(period) is [{ Tokens.Total: 5 }, { Tokens.Total: 1 }]);
+            var monitor = new Reading(new CodexProvider());
+            monitor.UseAccount(new(), "local");
+            monitor.UpdatePools([shortPool, week], 20010);
+            Check(monitor.Due == 20070);
+            Check(monitor.ApplySnapshot(counter.Latest!, 20021));
+            Check(monitor.DisplayPools[0].Remaining == 45 && monitor.DisplayPools[1].Remaining == 87);
+            Check(monitor.Pools[0].Remaining == 50 && monitor.Pools[1].Remaining == 90);
+            monitor.UpdatePools([shortPool, week], 20025);
+            Check(!monitor.ApplySnapshot(counter.Latest!, 20026) && monitor.DisplayPools[0].Remaining == 50);
+            monitor.ApplySnapshot(new(DateTimeOffset.FromUnixTimeSeconds(20040), new(300, 38040, 100), null), 20041);
+            Check(monitor.Due == 20041 && monitor.DisplayPools[0].Remaining == 50);
+            monitor.UpdatePools([shortPool with { Reset = 20060 }, week], 20050);
+            Check(monitor.Due == 20060);
+            var reopened = new CodexTokens(folder.FullName);
+            Check(reopened.History(default).Rows(UsagePeriod.Day).Sum(r => r.Tokens.Total) == 170 && reopened.FilesRead == 0);
+            File.AppendAllText(sessionFile, Usage(20030, 190));
+            Check(reopened.History(default).Rows(UsagePeriod.Day).Sum(r => r.Tokens.Total) == 190 && reopened.FilesRead == 1);
+            var moved = Path.Combine(sessions.FullName, "moved.jsonl");
+            File.Move(sessionFile, moved);
+            try { Check(reopened.History(default).Rows(UsagePeriod.Day).Sum(r => r.Tokens.Total) == 190); }
+            finally { File.Delete(moved); }
+            Check(new CodexTokens(folder.FullName).History(default).Rows(UsagePeriod.Day).Sum(r => r.Tokens.Total) == 190);
+            var cachePath = Path.Combine(folder.FullName, UsageStore.FileName);
+            using (var store = new UsageStore(cachePath))
+            {
+                store.Observe("A", [shortPool, week], 20021);
+                store.Observe("B", [shortPool with { Remaining = 20 }], 20022);
+                store.Observe("A", [shortPool with { Remaining = 60 }], 20025);
+                Check(store.Last("A", shortPool.Id, true) == null);
+                Check(store.Last("B", shortPool.Id, false)?.Used == 80);
+                store.Observe("A", [shortPool with { Reset = 38030, Remaining = 99 }], 20031);
+                Check(store.Last("A", shortPool.Id, true) is { Early: true, Closed: 20030, Used: 40 });
+                Check(store.Last("A", week.Id, false) is { Closed: null });
+                Check(store.Last("B", shortPool.Id, true) == null);
+            }
+            using (var store = new UsageStore(cachePath))
+            {
+                Check(store.History("A").Rows(UsagePeriod.FiveHours) is
+                    [{ Tracked: true, Closed: false, Tokens.Total: 20 }, { Tracked: true, Early: true, Tokens.Total: 70 }]);
+                var idle = shortPool with { Reset = 56030, Remaining = 100, FrozenSeconds = 18000 };
+                store.Observe("A", [idle], 38030);
+                store.Observe("A", [idle with { Reset = 56040 }], 38040);
+                Check(store.Last("A", shortPool.Id, false) == null);
+                Check(store.Last("A", shortPool.Id, true) is { Closed: 38030, Early: false });
+                Check(store.History("A").Rows(UsagePeriod.FiveHours).Length == 2);
+            }
+            Log.Append(path, "first", 1);
+            Log.Append(path, "second", 1);
+            Log.Append(path, "third", 1);
+            using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None))
+                Log.Append(path, "locked", 1024);
+            Check(File.ReadAllLines(path).SequenceEqual(["third"]));
+            Check(!File.Exists(path + ".1"));
+            Log.FileName = path;
+            Log.Warmup("window opened");
+            Log.Error("test", new Exception("private-value"));
+            Log.Info("line one\nline two");
+            using var codexScope = new Log.Scope(Log.Category.Codex);
+            using var response = CodexLog.Response(42, """
+                {"id":1,"result":{"rateLimitsByLimitId":{"codex":{"primary":{"usedPercent":12}}},"accessToken":"private-value","email":"private-value"}}
+                """);
+            Check(response.RootElement.GetProperty("result").GetProperty("accessToken").GetString() == "private-value");
+            using var error = CodexLog.Response(42, """{"id":2,"error":{"code":401,"message":"Unauthorized private-value"}}""");
+            using var output = new StreamReader(new MemoryStream("OK\nprivate-value"u8.ToArray()));
+            var captured = new System.Text.StringBuilder();
+            using (new Log.Scope(Log.Category.Warmup))
+                await Task.Run(() => CodexLog.ReadOutput(output, 42, false, default, captured));
+            Check(captured.ToString().Trim().ReplaceLineEndings("\n") == "OK\nprivate-value");
+            Check(!WarmupLog.Exchange(captured.ToString(), true).Contains("private-value"));
+            Check(WarmupLog.Exchange("").EndsWith("(no output)"));
+            Log.Info("refresh");
+            var logged = new WarmupRun(DateTimeOffset.UtcNow, new("first", "low"), "Unconfirmed", true);
+            Log.Stop();
+            var entries = File.ReadAllLines(path);
+            Check(entries.All(e => !e.Contains("private-value")));
+            Check(entries.Any(e => e.Contains("[Codex] INFO refresh")));
+            Check(entries.Any(e => e.Contains("<< stdout OK")));
+            Check(entries.Any(e => e.Contains("unauthorized")));
+            Check(entries.Any(e => e.Contains("line one line two")));
+            Check(entries.Any(e => e.Contains("[System] ERROR test Exception")));
+            var prefix = $"{logged.Time.AddMinutes(-1):O} [1:1] [Warmup] INFO ";
+            Log.Append(path, prefix + "Manual warm-up model=first effort=medium result=Unconfirmed");
+            Log.Append(path, prefix + "Manual warm-up model=first effort=medium result=Completed");
+            Log.Append(path, prefix + $"Automatic warm-up account=A started={logged.Time:O} model=first effort=low result=Unconfirmed");
+            Log.Append(path, prefix + "Codex command: codex exec --model first --effort low \"Reply only OK. Do not use tools.\"");
+            Log.Append(path, prefix + "Codex pid=42 << stdout OK");
+            Log.Append(path, prefix + $"Automatic warm-up account=A started={logged.Time:O} model=first effort=low result=Sent · Awaiting quota check");
+            Log.Append(path, prefix + $"Automatic warm-up account=A started={logged.Time:O} model=first effort=low result=Sent · Quota window active");
+            Log.Append(path, prefix + "Manual warm-up account=A started=bad model= effort= result=Cancelled");
+            var legacyPath = Path.Combine(folder.FullName, "settings.json");
+            var prefs = new Settings { Theme = "Dark", WarmupAccount = "A", WarmupUntil = 500, Language = Localization.Chinese };
+            File.WriteAllBytes(legacyPath, JsonSerializer.SerializeToUtf8Bytes(prefs, QuotaJson.Default.Settings));
+            var migrated = State.Load(cachePath, legacyPath, path);
+            Check(!File.Exists(legacyPath) && File.Exists(legacyPath + ".bak"));
+            Check(migrated.Theme == "Dark" && migrated.WarmupUntil == 500);
+            using (var store = new UsageStore(cachePath))
+                Check(store.Warmups("A") is [{ Automatic: true, Result: "Prompt: Reply only OK. Do not use tools. · Reply: OK" }, { Automatic: false, Result: "Completed" }]);
+            migrated.Theme = "Light";
+            State.Save(cachePath, migrated, logged);
+            State.Save(cachePath, migrated, logged with { Result = "Cancelled" });
+            var oldDatabase = Path.Combine(folder.FullName, "usage.db");
+            File.Move(cachePath, oldDatabase);
+            Check(UsageStore.ResolvePath(folder.FullName) == cachePath && !File.Exists(oldDatabase));
+            File.WriteAllText(oldDatabase, "untouched");
+            Check(UsageStore.ResolvePath(folder.FullName) == cachePath && File.ReadAllText(oldDatabase) == "untouched");
+            File.WriteAllText(legacyPath, "invalid");
+            Check(State.Load(cachePath, legacyPath, path).Theme == "Light");
+            try { reopened.History(default, "A", rebuild: true); Check(false); }
+            catch (InvalidDataException) { }
+            Check(reopened.History(default, "A", false).Rows(UsagePeriod.Day).Sum(r => r.Tokens.Total) == 190);
+            File.WriteAllText(sessionFile, Usage(20050, 33));
+            var rebuilt = reopened.History(default, "A", rebuild: true);
+            Check(rebuilt.Rows(UsagePeriod.Day).Sum(r => r.Tokens.Total) == 33);
+            Check(rebuilt.Rows(UsagePeriod.FiveHours).Length == 2);
+            using (var store = new UsageStore(cachePath))
+            {
+                Check(store.Warmups("A") is [{ Result: "Cancelled" }, { Result: "Completed" }]);
+                Check(store.Warmups("B").Length == 0);
+                Check(store.LoadSettings()?.Theme == "Light");
+            }
+            using (var file = File.OpenWrite(path)) file.SetLength(Log.Limit - 4);
+            Log.Append(path, "测");
+            Check(!File.Exists(path + ".1"));
+            Check(File.ReadAllLines(path).SequenceEqual(["测"]));
+        }
+        finally
+        {
+            File.Delete(path);
+            File.Delete(sessionFile);
+            File.Delete(Path.Combine(folder.FullName, "usage.db"));
+            File.Delete(Path.Combine(folder.FullName, UsageStore.FileName));
+            File.Delete(Path.Combine(folder.FullName, "settings.json"));
+            File.Delete(Path.Combine(folder.FullName, "settings.json.bak"));
+            sessions.Delete();
+            folder.Delete();
+        }
         var s = new Settings();
         Pool[] Pair(long end, decimal remaining) =>
             [new("a", "A", remaining, end), new("b", "B", remaining, end)];
@@ -158,12 +471,33 @@ static class Checks
         Check(hover.Sample(false, 5010) == 153);
         Check(hover.Sample(true, 5020) == 0 && hover.Sample(false, 7000) == 153);
         Check(hover.Sample(true, 8020) == 0 && hover.Sample(true, 11020) == 255);
+        Check(hover.Sample(false, 12000, warmup: true) == 255);
+        Check(hover.Sample(true, 12001, warmup: true) == 255);
+        Check(hover.Sample(true, 16000) == 0 && hover.Sample(false, 16001) == 153);
         var provider = new CodexProvider();
         var full = CodexProvider.Parse(JsonElement.Parse("""
             {"rateLimits":{"limitId":"codex","primary":{"usedPercent":0,"windowDurationMins":300,"resetsAt":19000},
              "secondary":{"usedPercent":5,"windowDurationMins":10080,"resetsAt":605800}}}
             """));
         Check(full[0].Name == "codex · 5h" && full[1].Name == "codex · 7d");
+        var alternate = CodexProvider.Parse(JsonElement.Parse("""
+            {"rateLimits":{"primary":{"remainingPercent":100,"limit":500,"windowDurationMins":300,"resetsAt":19000}}}
+            """));
+        Check(CodexProvider.WarmupDeadline(alternate, 1000) == 19000);
+        Check(CodexProvider.Primary([new("codex/primary", "primary", 42, 1500)])?.Reset == 1500);
+        var accountA = CodexProvider.Identify(JsonElement.Parse("""{"account":{"email":"a@example.org","workspaceName":"A"}}"""))!;
+        var accountB = CodexProvider.Identify(JsonElement.Parse("""{"account":{"email":"a@example.org","workspaceName":"B"}}"""))!;
+        Check(accountA != accountB && !accountA.Contains('@') && CodexProvider.Identify(JsonElement.Parse("""{"account":null}""")) == null);
+        var scoped = new Settings { WarmupUntil = 19000 };
+        scoped.SelectAccount(accountA);
+        scoped.SelectAccount(accountB);
+        Check(scoped.WarmupUntil == 0);
+        scoped.WarmupUntil = 20000;
+        scoped = JsonSerializer.Deserialize(JsonSerializer.Serialize(scoped, QuotaJson.Default.Settings), QuotaJson.Default.Settings)!;
+        scoped.SelectAccount(accountA);
+        Check(scoped.WarmupUntil == 19000);
+        scoped.SelectAccount(accountB);
+        Check(scoped.WarmupUntil == 20000);
         var timer = new Reading(provider);
         timer.UpdatePools([.. full], 1000);
         Check(timer.Pools[0].FrozenSeconds == 18000 && timer.Due == 1010);
@@ -206,11 +540,13 @@ static class Checks
         blocked.UpdatePools([full[0], full[1] with { Remaining = 0 }], 1000);
         Check(blocked.WarmupBlocked && !blocked.SuggestWarmup(new()));
         var untouched = new Settings();
-        await blocked.WarmUpNow(untouched, default, _ => true, new("test", "low"));
-        Check(untouched.WarmupUntil == 0 && untouched.LastManual == null);
+        await blocked.WarmUpNow(untouched, default, (_, _) => true, new("test", "low"));
+        Check(untouched.WarmupUntil == 0 && blocked.WarmupHistory.Length == 0);
         blocked.UpdatePools([full[0] with { Remaining = 0 }, full[1]], 1000);
         Check(blocked.WarmupBlocked && !blocked.SuggestWarmup(new()));
-        blocked.UpdatePools([.. full], 1000);
+        blocked.UseAccount(untouched, "test");
+        var current = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        blocked.UpdatePools([full[0] with { Reset = current + 18000 }, full[1]], current);
         Check(!blocked.WarmupBlocked && blocked.SuggestWarmup(new()) && !blocked.SuggestWarmup(s));
         Check(provider.ReserveWarmup(s, full, 1002));
         s = JsonSerializer.Deserialize(JsonSerializer.Serialize(s, QuotaJson.Default.Settings), QuotaJson.Default.Settings)!;
@@ -238,25 +574,137 @@ static class Checks
         manual.AutomaticModel = "automatic-model";
         manual.AutomaticEffort = "low";
         var choice = new WarmupOptions(models[^1].Id, "medium");
-        Check(CodexProvider.WarmupArguments(choice).EndsWith($"--model test-model --effort medium \"{CodexProvider.WarmupMessage}\""));
-        await reading.WarmUpNow(manual, default, state => state.WarmupUntil > start, choice);
-        Check(fake.Calls == 1 && !manual.CodexWarmup && manual.LastManual?.Options == choice && reading.Due >= start + 10);
-        await reading.WarmUpNow(manual, default, _ => true, choice);
-        Check(fake.Calls == 2 && reading.Status == " · Warm-up failed");
-        Check(await reading.SendWarmup(fake, manual, _ => true, default));
+        var stale = new Reading(provider);
+        stale.UpdatePools([.. full], start);
+        Check(!stale.CanWarmUp);
+        stale.UseAccount(scoped, accountB);
+        stale.UpdatePools([.. full], start - 100);
+        Check(!stale.CanWarmUp);
+        var errors = new TestProvider { MissingModel = true };
+        var attempts = new Reading(errors);
+        var retry = new Settings { CodexWarmup = true, AutomaticModel = choice.Model, AutomaticEffort = choice.Effort };
+        attempts.UpdatePools([full[0] with { Reset = start + 25 }], start);
+        Check(!await attempts.SendWarmup(errors, retry, (_, _) => true, default));
+        Check(errors.Reservations == 0 && retry.WarmupUntil == 0 && errors.Calls == 0);
+        errors.MissingModel = false;
+        await attempts.WarmUpNow(retry, default, (_, _) => false, choice);
+        Check(errors.Calls == 0 && retry.WarmupUntil == 0 && attempts.WarmupHistory[0].Result == "Skipped · Save failed");
+        errors.MissingCli = true;
+        Check(!await attempts.SendWarmup(errors, retry, (_, _) => true, default));
+        Check(errors.Reservations == 1 && retry.WarmupUntil == 0 && errors.Calls == 0);
+        errors.MissingCli = false;
+        await attempts.WarmUpNow(retry, default, (_, _) => true, choice);
+        Check(retry.WarmupUntil == start + 25 && errors.Calls == 1);
+        attempts.UpdatePools([full[0] with { Reset = start + 25, Remaining = 99 }], start + 10);
+        Check(attempts.WarmupHistory[0].Result == WarmupLog.Exchange("OK"));
+        Check(!attempts.Status.Contains("Sent"));
+        errors.Gate = new();
+        errors.Gate.SetResult();
+        attempts.UpdatePools([full[0] with { Reset = start + 18000 }], start);
+        await attempts.WarmUpNow(retry, default, (_, _) => true, choice);
+        var sliding = new Reading(provider);
+        sliding.UseAccount(retry, "test", attempts.WarmupHistory);
+        sliding.UpdatePools([full[0] with { Reset = start + 18000 }], start);
+        sliding.UpdatePools([full[0] with { Reset = start + 18010 }], start + 10);
+        Check(sliding.WarmupHistory[0].Result == WarmupLog.Exchange("Different reply"));
+        Check(retry.WarmupUntil == start + 18000);
+        var gated = new TestProvider { Gate = new() };
+        var concurrent = new Reading(gated) { Refreshing = true };
+        var preferences = new Settings();
+        var firstRun = concurrent.WarmUpNow(preferences, default, (_, _) => true, choice);
+        Check(concurrent.Warming && !firstRun.IsCompleted);
+        var pendingRun = concurrent.WarmupHistory.Single();
+        Check(pendingRun.Result == "Sending…" && pendingRun.Options == choice);
+        var duplicateRun = concurrent.WarmUpNow(preferences, default, (_, _) => true, choice);
+        Check(duplicateRun.IsCompletedSuccessfully);
+        Check(!await concurrent.SendWarmup(gated, preferences, (_, _) => true, default) && gated.Reservations == 0);
+        gated.Gate.SetResult();
+        await firstRun;
+        Check(!concurrent.Warming && gated.Calls == 1 && concurrent.WarmupHistory.Length == 1);
+        Check(concurrent.WarmupHistory[0].Time == pendingRun.Time && concurrent.WarmupHistory[0].Result != "Sending…");
+        Check(!await concurrent.SendWarmup(gated, preferences, (_, _) => true, default));
+        Check(concurrent.CanWarmUp && gated.Reservations == 0 && concurrent.WarmupHistory.Length == 1);
+        // The first quota check after a manual run may still report a fresh, full window.
+        preferences.CodexWarmup = true;
+        var afterManual = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 10;
+        Pool[] stillFull = [full[0] with { Reset = afterManual + 18000 }];
+        Check(CodexProvider.WarmupDeadline(stillFull, afterManual) != null);
+        Check(!provider.ReserveWarmup(preferences, stillFull, afterManual));
+        concurrent.UpdatePools(stillFull, afterManual);
+        await concurrent.WarmUpNow(preferences, default, (_, _) => true, choice);
+        Check(preferences.WarmupUntil == afterManual + 18000);
+        Check(!provider.ReserveWarmup(preferences, [full[0] with { Reset = afterManual + 18120 }], afterManual + 120));
+        gated.Gate = new();
+        var autoRun = concurrent.SendWarmup(gated, preferences, (_, _) => true, default);
+        Check(concurrent.Warming && !concurrent.CanWarmUp);
+        Check(concurrent.WarmUpNow(preferences, default, (_, _) => true, choice).IsCompletedSuccessfully);
+        gated.Gate.SetResult();
+        Check(await autoRun && concurrent.CanWarmUp && gated.Calls == 3);
+        var isolated = CodexProvider.IsolatedThread(choice);
+        Check(isolated["ephemeral"]!.GetValue<bool>() && isolated["isolatedDynamicTools"]!.GetValue<bool>() &&
+            isolated["environments"]!.AsArray().Count == 0 && isolated["dynamicTools"]!.AsArray().Count == 0 &&
+            isolated["developerInstructions"]!.GetValue<string>() == "" && isolated["baseInstructions"]!.GetValue<string>() == "");
+        Check(CodexProvider.AutomaticChoice([new("gpt-6-luna", ["high", "low", "minimal"]), new("other", ["high"])], null, null)
+            == new WarmupOptions("gpt-6-luna", "minimal"));
+        using var events = new StringReader("""
+            {"method":"item/completed","params":{"threadId":"t","turnId":"1","item":{"type":"agentMessage","text":"OK"}}}
+            {"method":"item/completed","params":{"threadId":"t","turnId":"2","item":{"type":"agentMessage","text":"wrong"}}}
+            {"method":"turn/completed","params":{"threadId":"t","turn":{"id":"1","status":"completed"}}}
+            """);
+        Check(await CodexProvider.ReadWarmup(events, "t", "1", default) == "OK");
+        using var failedTurn = new StringReader("""
+            {"method":"item/completed","params":{"threadId":"t","turnId":"1","item":{"type":"agentMessage","text":"OK"}}}
+            {"method":"turn/completed","params":{"threadId":"t","turn":{"id":"1","status":"failed"}}}
+            """);
+        try { await CodexProvider.ReadWarmup(failedTurn, "t", "1", default); Check(false); }
+        catch (InvalidDataException) { }
+        await reading.WarmUpNow(manual, default, (state, _) => state.WarmupUntil > start, choice);
+        Check(fake.Calls == 1 && !manual.CodexWarmup && reading.WarmupHistory.Single().Options == choice && reading.Due >= start + 10);
+        await reading.WarmUpNow(manual, default, (_, _) => true, choice);
+        Check(fake.Calls == 2 && reading.Status == " · Unconfirmed");
+        manual.CodexWarmup = true;
+        Check(await reading.SendWarmup(fake, manual, (_, _) => true, default));
         var restored = JsonSerializer.Deserialize(JsonSerializer.Serialize(manual, QuotaJson.Default.Settings), QuotaJson.Default.Settings)!;
+        Check(new Settings().Language == Localization.English);
+        var localized = new Settings { Language = Localization.Chinese };
+        var languageJson = JsonSerializer.Serialize(localized, QuotaJson.Default.Settings);
+        Check(JsonSerializer.Deserialize(languageJson, QuotaJson.Default.Settings)?.Language == Localization.Chinese);
+        localized.Language = "unsupported";
+        State.UpgradeSettings(localized);
+        Check(localized.Language == Localization.English);
         Check(restored.AutomaticModel == "automatic-model" && restored.AutomaticEffort == "low");
-        Check(restored.LastAutomatic is { Result: "Completed", Options: { Model: "automatic-model", Effort: "low" } });
-        Check(restored.LastManual is { Result: "Failed", Options.Effort: "medium" });
-        Check(!await reading.SendWarmup(fake, manual, _ => false, default) && fake.Calls == 3);
+        Check(reading.WarmupHistory is [
+            { Automatic: true, Result: "Prompt: Reply OK · Reply: OK", Options: { Model: "automatic-model", Effort: "low" } },
+            { Automatic: false, Result: "Unconfirmed", Options.Effort: "medium" },
+            { Automatic: false, Result: "Prompt: Reply OK · Reply: OK" }]);
+        Check(!JsonSerializer.Serialize(manual, QuotaJson.Default.Settings).Contains("WarmupHistory"));
+        reading.UseAccount(manual, "test", Enumerable.Range(0, WarmupLog.Limit)
+            .Select(i => new WarmupRun(DateTimeOffset.UtcNow.AddMinutes(-i), choice, i.ToString())).ToArray());
+        Check(!await reading.SendWarmup(fake, manual, (_, _) => false, default) && fake.Calls == 3);
+        Check(reading.WarmupHistory.Length == WarmupLog.Limit &&
+            reading.WarmupHistory[0].Result == "Skipped · Save failed" &&
+            reading.WarmupHistory[^1].Result == (WarmupLog.Limit - 2).ToString());
         Console.WriteLine("Offline checks passed");
         if (!live) return;
-        var last = (await CodexProvider.Models(default))[^1];
-        Console.WriteLine(CodexProvider.WarmupArguments(new(last.Id, last.PreferredEffort)));
+        var historySource = new CodexTokens();
+        var localHistory = historySource.History(default);
+        Console.WriteLine($"Imported {historySource.FilesRead} files");
+        var secondScan = new CodexTokens();
+        secondScan.History(default);
+        Console.WriteLine($"Reopened {secondScan.FilesRead} changed files");
+        foreach (var period in Enum.GetValues<UsagePeriod>())
+        {
+            var rows = localHistory.Rows(period);
+            Console.WriteLine($"{period} rows={rows.Length} early={rows.Count(r => r.Early)} latest={rows.FirstOrDefault()}");
+        }
+        Console.WriteLine(CodexProvider.AutomaticChoice(await CodexProvider.Models(default), null, null));
         foreach (var p in new IQuotaProvider[] { new CodexProvider(), new AntigravityProvider() })
         {
             var pools = await p.ReadAsync(default);
             Console.WriteLine($"{p.Name} · {pools.Length} pools");
+            if (p is CodexProvider)
+                foreach (var entry in new CodexTokens().Read(pools, new(), DateTimeOffset.UtcNow.ToUnixTimeSeconds(), default))
+                    Console.WriteLine($"{entry.Key} local tokens: {entry.Value.Current}");
         }
     }
 }

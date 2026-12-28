@@ -1,3 +1,4 @@
+using static AIQuota.Localization;
 using System.Runtime.InteropServices;
 using System.Security;
 using Microsoft.Win32;
@@ -21,7 +22,7 @@ static partial class WindowsPlatform
                 using var key = Registry.CurrentUser.OpenSubKey(Run);
                 return key?.GetValue("AIQuota") as string == Command;
             }
-            catch (Exception) { return false; }
+            catch (Exception ex) { Log.Error("Startup read", ex); return false; }
         }
         set
         {
@@ -71,15 +72,16 @@ static partial class WindowsPlatform
 
     public static void Notify(Settings settings, string service, List<Pool> pools)
     {
-        if (settings.Sound) MessageBeep(0x40);
+        Log.Info($"{service} reset notification pools={pools.Count} sound={settings.Sound} toast={settings.Toast}");
+        if (settings.Sound && MessageBeep(0x40) == 0) Log.Info("Notification sound failed");
         if (!settings.Toast) return;
         using var key = Registry.CurrentUser.CreateSubKey(@"Software\Classes\AppUserModelId\" + AppId);
         key.SetValue("DisplayName", "AIQuota");
-        var details = string.Join("\n", pools.Select(x => $"{x.Name} · {x.Percent} remaining"));
+        var details = string.Join("\n", pools.Select(x => $"{PoolName(x)} · {string.Format(T("{0} remaining"), x.Percent)}"));
         var doc = new XmlDocument();
         doc.LoadXml($"""
             <toast><visual><binding template="ToastGeneric">
-            <text>{SecurityElement.Escape(service)} quota reset</text>
+            <text>{SecurityElement.Escape(service)} {T("quota reset")}</text>
             <text>{SecurityElement.Escape(details)}</text>
             </binding></visual><audio silent="true"/></toast>
             """);

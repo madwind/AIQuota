@@ -1,17 +1,24 @@
 using System.Diagnostics;
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Security.Cryptography;
+using System.Text;
 
 namespace AIQuota;
 
 record WarmupOptions(string Model, string Effort);
 record WarmupModel(string Id, string[] Efforts)
 {
-    public string PreferredEffort => Efforts.Contains("low") ? "low" : Efforts[0];
+    static readonly string[] EffortOrder = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+    public string PreferredEffort => EffortOrder.FirstOrDefault(Efforts.Contains) ?? Efforts[0];
     public override string ToString() => Id;
 }
 
 sealed class CodexProvider : IQuotaProvider, IWarmupProvider
 {
+    public string? AccountKey { get; private set; }
+    internal static Pool? Primary(Pool[] pools) => pools.FirstOrDefault(p =>
+        p.Id == "codex/primary" || p.Id.StartsWith("codex/primary/", StringComparison.Ordinal));
     public string Name => "Codex";
     internal static bool Exhausted(Pool[] pools) => pools.Any(p => p.Remaining <= 0 &&
         (p.Id is "codex/primary" or "codex/secondary" ||
@@ -20,7 +27,7 @@ sealed class CodexProvider : IQuotaProvider, IWarmupProvider
 
     internal static long? WarmupDeadline(Pool[] pools, long now)
     {
-        var primary = pools.FirstOrDefault(p => p.Id.StartsWith("codex/primary/", StringComparison.Ordinal));
+        var primary = Primary(pools);
         if (primary is not { Remaining: 100, Reset: long end, WindowMinutes: int minutes }
             || minutes <= 0 || Exhausted(pools)) return null;
         // Allow for second-level timestamps and small clock differences.
@@ -30,18 +37,24 @@ sealed class CodexProvider : IQuotaProvider, IWarmupProvider
 
     public bool ReserveWarmup(Settings settings, Pool[] pools, long now)
     {
-        if (!settings.CodexWarmup || settings.WarmupUntil > now ||
-            WarmupDeadline(pools, now) is not long end) return false;
+        var deadline = WarmupDeadline(pools, now);
+        if (!settings.CodexWarmup || settings.WarmupUntil > now || deadline is not long end) return false;
         settings.WarmupUntil = end;
         return true;
     }
 
-    public const string WarmupMessage = "Reply only OK. Do not use tools.";
+    public const string WarmupMessage = "Reply OK";
 
+    // model/list has no price field. Prefer known lightweight families, then the CLI list tail.
+    internal static WarmupModel Lightweight(WarmupModel[] models) =>
+        models.FirstOrDefault(m => m.Id.EndsWith("-luna", StringComparison.Ordinal)) ??
+        models.FirstOrDefault(m => m.Id.EndsWith("-nano", StringComparison.Ordinal)) ??
+        models.FirstOrDefault(m => m.Id.EndsWith("-mini", StringComparison.Ordinal) && m.PreferredEffort is "none" or "minimal" or "low") ??
+        models[^1];
 
     public static WarmupOptions? AutomaticChoice(WarmupModel[] models, string? model, string? effort)
     {
-        var selected = model == null ? models[^1] : models.FirstOrDefault(m => m.Id == model);
+        var selected = model == null ? Lightweight(models) : models.FirstOrDefault(m => m.Id == model);
         if (selected == null || (effort != null && !selected.Efforts.Contains(effort))) return null;
         return new(selected.Id, effort ?? selected.PreferredEffort);
     }
@@ -49,18 +62,81 @@ sealed class CodexProvider : IQuotaProvider, IWarmupProvider
     public async Task<WarmupOptions> AutomaticOptions(string? model, string? effort, CancellationToken token) =>
         AutomaticChoice(await Models(token), model, effort) ?? throw new WarmupSelectionUnavailableException();
 
-    public Task WarmupAsync(CancellationToken token, WarmupOptions options) =>
-        Cli.Execute("codex", WarmupArguments(options), token);
+    public Task<string> WarmupAsync(CancellationToken token, WarmupOptions options) =>
+        Cli.Execute("codex", Server, (p, ct) => SendIsolated(p, options, ct), token);
 
     static bool IsToken(string value) => value.Length > 0 && char.IsAsciiLetterOrDigit(value[0]) &&
         value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '.' or '_');
 
-    internal static string WarmupArguments(WarmupOptions options)
+    internal static void ValidateOptions(WarmupOptions options)
     {
         if (!IsToken(options.Model) || !IsToken(options.Effort)) throw new InvalidDataException();
-        return "exec --ephemeral --ignore-user-config --skip-git-repo-check " +
-            "--sandbox read-only --web-search disabled --no-subagents --no-read-memories " +
-            $"--model {options.Model} --effort {options.Effort} \"{WarmupMessage}\"";
+    }
+
+    internal static JsonObject IsolatedThread(WarmupOptions options) => new()
+    {
+        ["model"] = options.Model, ["ephemeral"] = true, ["isolatedDynamicTools"] = true,
+        ["baseInstructions"] = "", ["developerInstructions"] = "",
+        ["dynamicTools"] = new JsonArray(), ["environments"] = new JsonArray()
+    };
+
+    static async Task<string> SendIsolated(Process p, WarmupOptions options, CancellationToken ct)
+    {
+        string thread;
+        try
+        {
+            ValidateOptions(options);
+            var result = await Query(p, "thread/start", ct, IsolatedThread(options));
+            var info = result.GetProperty("thread");
+            if (!info.GetProperty("ephemeral").GetBoolean() || result.GetProperty("model").GetString() != options.Model)
+                throw new InvalidDataException();
+            thread = info.GetProperty("id").GetString() ?? throw new InvalidDataException();
+            ct.ThrowIfCancellationRequested();
+        }
+        catch (Exception ex) { throw new WarmupStartException(ex); }
+
+        var turn = new JsonObject
+        {
+            ["threadId"] = thread, ["effort"] = options.Effort,
+            ["input"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = WarmupMessage, ["text_elements"] = new JsonArray() })
+        };
+        await p.StandardInput.WriteLineAsync(new JsonObject
+        {
+            ["id"] = 2, ["method"] = "turn/start", ["params"] = turn
+        }.ToJsonString());
+        var turnId = (await Reply(p, 2, ct)).GetProperty("turn").GetProperty("id").GetString();
+        return await ReadWarmup(p.StandardOutput, thread, turnId ?? throw new InvalidDataException(), ct);
+    }
+
+    internal static async Task<string> ReadWarmup(TextReader output, string thread, string turnId, CancellationToken ct)
+    {
+        string? reply = null;
+        while (await output.ReadLineAsync(ct) is { } line)
+        {
+            using var doc = JsonDocument.Parse(line);
+            var root = doc.RootElement;
+            if (!root.TryGetProperty("method", out var method) || !root.TryGetProperty("params", out var data) ||
+                !data.TryGetProperty("threadId", out var id) || id.GetString() != thread) continue;
+            if (method.ValueEquals("turn/completed"))
+            {
+                var turn = data.GetProperty("turn");
+                if (turn.GetProperty("id").GetString() != turnId) continue;
+                if (!turn.GetProperty("status").ValueEquals("completed") || string.IsNullOrWhiteSpace(reply))
+                    throw new InvalidDataException();
+                return reply.Trim();
+            }
+            if (!data.TryGetProperty("turnId", out var current) || current.GetString() != turnId) continue;
+            if (method.ValueEquals("item/completed"))
+            {
+                var item = data.GetProperty("item");
+                if (item.GetProperty("type").ValueEquals("agentMessage")) reply = item.GetProperty("text").GetString();
+            }
+            else if (method.ValueEquals("thread/tokenUsage/updated") && data.TryGetProperty("tokenUsage", out var usage)
+                && usage.TryGetProperty("last", out var last) && last.TryGetProperty("totalTokens", out var total)
+                && total.ValueKind == JsonValueKind.Number)
+                Log.Warmup($"Isolated warm-up tokens={total}");
+        }
+        throw new EndOfStreamException();
     }
 
     const string Server = "app-server --stdio -c analytics.enabled=false";
@@ -85,15 +161,45 @@ sealed class CodexProvider : IQuotaProvider, IWarmupProvider
         return models.ToArray();
     }
 
-    public Task<Pool[]> ReadAsync(CancellationToken token) =>
-        Cli.Run("codex", Server, async (p, ct) => Parse(await Query(p, "account/rateLimits/read", ct)), token);
-
-    static async Task<JsonElement> Query(Process p, string method, CancellationToken ct)
+    internal static string? Identify(JsonElement result)
     {
-        await p.StandardInput.WriteLineAsync("""{"id":0,"method":"initialize","params":{"clientInfo":{"name":"aiquota","title":"AIQuota","version":"1.0"}}}""");
+        if (!result.TryGetProperty("account", out var account) || account.ValueKind != JsonValueKind.Object ||
+            !account.TryGetProperty("email", out var address) || string.IsNullOrWhiteSpace(address.GetString())) return null;
+        var workspace = account.TryGetProperty("workspaceName", out var name) ? name.GetString() : null;
+        var identity = address.GetString()!.Trim().ToLowerInvariant() + "\n" + workspace;
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity)));
+    }
+
+    internal static Task<string?> CurrentAccount(CancellationToken token) =>
+        Cli.RunProcess("codex", Server, async (p, ct) => Identify(await Query(p, "account/read", ct)), token);
+
+    public async Task<Pool[]> ReadAsync(CancellationToken token)
+    {
+        string? key = null;
+        var pools = await Cli.Run("codex", Server, async (p, ct) =>
+        {
+            var result = await Query(p, "account/rateLimits/read", ct);
+            await p.StandardInput.WriteLineAsync("""{"id":2,"method":"account/read","params":{"refreshToken":false}}""");
+            try { key = Identify(await Reply(p, 2, ct)); }
+            catch (KeyNotFoundException) { Log.Info("Account identity unavailable"); }
+            return Parse(result);
+        }, token);
+        AccountKey = key;
+        return pools;
+    }
+
+    static async Task<JsonElement> Query(Process p, string method, CancellationToken ct, JsonObject? parameters = null)
+    {
+        async Task Send(string request)
+        {
+            await p.StandardInput.WriteLineAsync(request);
+            Log.Info($"Codex pid={p.Id} >> {request}");
+        }
+        await Send(parameters != null ? """{"id":0,"method":"initialize","params":{"clientInfo":{"name":"aiquota","version":"1.0"},"capabilities":{"experimentalApi":true}}}""" :
+            """{"id":0,"method":"initialize","params":{"clientInfo":{"name":"aiquota","title":"AIQuota","version":"1.0"}}}""");
         await Reply(p, 0, ct);
-        await p.StandardInput.WriteLineAsync("""{"method":"initialized"}""");
-        await p.StandardInput.WriteLineAsync($$$"""{"id":1,"method":"{{{method}}}","params":{}}""");
+        await Send("""{"method":"initialized"}""");
+        await Send(new JsonObject { ["id"] = 1, ["method"] = method, ["params"] = parameters ?? new JsonObject() }.ToJsonString());
         return await Reply(p, 1, ct);
     }
 
@@ -101,7 +207,7 @@ sealed class CodexProvider : IQuotaProvider, IWarmupProvider
     {
         while (await p.StandardOutput.ReadLineAsync(ct) is { } line)
         {
-            using var doc = JsonDocument.Parse(line);
+            using var doc = CodexLog.Response(p.Id, line);
             var root = doc.RootElement;
             if (root.TryGetProperty("id", out var v) && v.ValueKind == JsonValueKind.Number && v.GetInt32() == id)
                 return root.GetProperty("result").Clone();
@@ -130,17 +236,16 @@ sealed class CodexProvider : IQuotaProvider, IWarmupProvider
                 var w = item.Value;
                 if (w.ValueKind != JsonValueKind.Object) continue;
                 long? reset = w.TryGetProperty("resetsAt", out var r) && r.ValueKind == JsonValueKind.Number ? r.GetInt64() : null;
-                if (w.TryGetProperty("remainingPercent", out var remaining) &&
-                    w.TryGetProperty("limit", out var cap) && cap.ToString() != "unlimited")
-                {
-                    pools.Add(new($"{key}/{slot}", $"{label} · {slot}", remaining.GetDecimal(), reset));
-                    continue;
-                }
-                if (!w.TryGetProperty("usedPercent", out var used)) continue;
+                if (w.TryGetProperty("limit", out var cap) && cap.ToString() == "unlimited") continue;
+                decimal left;
+                if (w.TryGetProperty("remainingPercent", out var remaining) && remaining.ValueKind == JsonValueKind.Number)
+                    left = remaining.GetDecimal();
+                else if (w.TryGetProperty("usedPercent", out var used)) left = 100 - used.GetDecimal();
+                else continue;
                 int? minutes = w.TryGetProperty("windowDurationMins", out var m) && m.ValueKind == JsonValueKind.Number
                     ? m.GetInt32() : null;
                 var duration = minutes is int value ? Duration(value) : slot;
-                pools.Add(new($"{key}/{slot}/{duration}", $"{label} · {duration}", 100 - used.GetDecimal(), reset, minutes));
+                pools.Add(new(minutes == null ? $"{key}/{slot}" : $"{key}/{slot}/{duration}", $"{label} · {duration}", left, reset, minutes));
             }
         }
     }

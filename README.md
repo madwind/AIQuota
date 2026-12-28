@@ -1,57 +1,67 @@
 # AIQuota
 
-Track Codex and Google Antigravity quotas, reset times and notifications from the Windows system tray. AIQuota uses .NET 11, Avalonia and Native AOT.
+[简体中文](README.zh-CN.md)
 
-## Install on Windows x64
+AIQuota shows remaining Codex and Google Antigravity quotas, local reset times and countdowns in a floating panel on Windows x64. It keeps checking while the panel is hidden.
 
-1. Download [AIQuota-win-x64.zip](https://github.com/madwind/AIQuota/releases/latest/download/AIQuota-win-x64.zip) and extract all three files together in a writable folder.
-2. Sign in to the official CLIs you use and put them on PATH. AIQuota supports native codex.exe and the Windows x64 npm package layout.
-3. Run `AIQuota.exe`. Keep both DLLs alongside the executable.
+## Get started
 
-AIQuota saves preferences, warm-up activity and notification history in `settings.json` beside `AIQuota.exe`. Keep this file when updating or moving the app. To upgrade from v0.1.0, exit AIQuota and move `%LOCALAPPDATA%\AIQuota\settings.json` next to the executable before starting the new version.
+1. [Download AIQuota for Windows x64](https://github.com/madwind/AIQuota/releases/latest/download/AIQuota-win-x64.zip). Extract the executable and all DLLs together into a writable folder.
+2. Sign in to each CLI you use. Make sure Windows can find `codex` or `agy` on your PATH.
+3. Run `AIQuota.exe`. The interface starts in English. Right-click the tray icon and choose **Language → 简体中文** to switch immediately. Choose **语言 → English** to switch back. AIQuota remembers your choice.
 
-## Using the overlay
+## Use the panel
 
-AIQuota starts at the bottom right or at the last saved position. The overlay is normally 60% opaque and lets clicks pass through. Move the pointer over it to hide it. Keep the pointer inside its bounds for three seconds to reveal a fully opaque, interactive panel. Drag the panel to move it. It snaps within 12 logical pixels of a screen edge. Moving outside restores 60% opacity and restarts the delay on the next entry. Click the tray icon to hide or show the overlay. Right-click for settings, manual refresh, warm-up and exit. Background checks continue while hidden.
+- **Show or hide** the panel by clicking the tray icon. Right-click for **Refresh Now**, **Theme**, **Run at Startup**, notification options and **Exit**.
+- **Move the panel** by holding the pointer over its location for three seconds. It disappears at first so clicks pass through, then becomes opaque and draggable. It snaps to screen edges and remembers its position.
+- **Read the quota** as a percentage remaining. Hover over a reset date for seconds and the time zone, or a provider name for the next check. A dash means no active deadline is available. If a check fails, the panel marks previous readings as stale and hides their timers.
+- **Control alerts** with **Quota Reset Notifications** and **Notification Sound** independently. If pop-ups are missing, check Windows notification settings and Do Not Disturb.
 
-The date beside each quota is its local reset time. Both the date and countdown show — until a reset time is available and the timer is running. Hover over a date for seconds and the time zone, or over a provider name for its next scheduled check.
+### Local Codex tokens
 
-## Codex warm-up
+Click a **Local tokens** value to open its period or choose **Usage history…** from the tray menu. Switch between 5-hour windows, 7-day windows, days and months. The chart covers up to 12 recent periods. Scroll through the table for older records. F5 refreshes the data and Esc closes the window.
 
-The **Warm Up** button turns amber when warm-up is recommended or pending. Otherwise it is green when automatic warm-up is on and neutral when off. Hover for details or click to review settings. A reported empty primary or weekly quota blocks both manual and automatic requests.
+AIQuota imports existing session statistics into `AIQuota.db` on first launch. Later launches check file metadata and read changes. Opening usage history queries the database. Imported statistics survive deletion of the original sessions.
 
-Open **Warm Up** beside Codex or **Codex Warm-Up…** in the tray. Manual and automatic requests share one model and reasoning effort selection.
+**Rebuild…** recalculates token totals, session snapshots and inferred windows from available files after confirmation. This drops usage from deleted sessions. Preferences, warm-ups, CLI observations and tracked windows are preserved. If no usable records are found, existing data is retained. Use **Refresh (F5)** for routine updates.
 
-**Warm Up Now** sends one request with the current selection and leaves saved preferences unchanged. Each request uses quota. After success, AIQuota checks quota again in about 10 seconds.
+AIQuota tracks 5-hour and weekly windows separately for each account using CLI readings. Usage percentages reflect the last observation. Early reset times are estimates. A sliding deadline at full quota does not open a new window. Gaps are filled from local snapshots and marked as inferred or possible early resets. Daily and monthly totals use local dates.
 
-Changes to the automatic switch, model and effort save immediately. Automatic warm-up takes effect at the next quota check.
+Each active Codex window shows local token usage. Hover over **Local tokens** for the exact count, start time and, when available, usage for the last confirmed reset. AIQuota subtracts the window duration from the reset time and sums changes in each session's cumulative counter by event time.
 
-**Latest activity** keeps separate automatic and manual records across restarts. Each shows local time, the model and effort passed to the CLI when available, and the result. Unconfirmed means completion could not be verified. The last available model is resolved again at execution time.
+The counter reads `sessions` and `archived_sessions` under `CODEX_HOME` (default `~/.codex`) without uploading logs or saving conversations. Counts combine all accounts and exclude other devices, ephemeral sessions and files deleted before import. Windows can overlap. Avoid adding the counts together or converting them directly to quota percentages.
 
-Choose **Last available model** to follow the list or select a specific model. The initial effort is low when supported. If a saved selection becomes unavailable, the request is skipped. It is off by default. It requires 100% remaining in the primary window and a reset time within five seconds of a full window from now. Missing timing data or zero weekly quota prevents automatic warm-up. A full weekly window alone does not trigger it. AIQuota saves the reset time before sending to avoid automatic retries after failures or restarts. Manual requests bypass this limit.
+## Warm up Codex
 
-Warm-up runs `codex exec` in an empty temporary directory with a read-only sandbox, an ephemeral session and explicit model and effort flags. It ignores user configuration and requests a reply of OK. Costs depend on your account. A new quota window is not guaranteed.
+Choose **Warm Up** on the panel or **Codex Warm-Up…** in the tray. Leave **Automatic (lightweight)** selected to let AIQuota choose both the model and reasoning effort. You can also set both manually. Changes save immediately.
 
-## Quota and notifications
+**Warm Up Now** sends one request. **Each request consumes quota** and may start a new quota window. Check **Recent activity** for the latest 20 attempts for the current account and workspace. The panel becomes interactive when a warm-up is needed or running. Amber means recommended or pending. Green means automatic warm-up is enabled with no pending request.
 
-- Codex uses App Server over stdio and reads `account/rateLimits/read`, preferring `rateLimitsByLimitId`. Precision depends on the percentages returned by the service.
-- Codex windows below 100% show the reset time and countdown as soon as a reset time is available. At 100%, both fields initially show —. AIQuota checks again after about 10 seconds and starts counting down once the remaining time decreases beyond a small timing tolerance. Unused windows keep both placeholders.
-- Antigravity uses `agy usage --json` and reads `remaining_fraction` from `command.data.groups[].buckets[]`.
-- AIQuota checks at startup, every minute and sooner if a reset is due. Each successful Codex check also evaluates automatic warm-up when enabled. A reset requires an expired previous timestamp and a new future timestamp. Resets in one query share a notification. AIQuota skips the notification if the history cannot be saved.
-- Failed queries show stale data from the current session when available. Switching CLI accounts may affect reset detection.
-- Optional startup uses the current user's Run registry key. Disable it before moving the app and re-enable it at the new location. The first toast registers AIQuota.Desktop under the user's AppUserModelId. Windows notification settings and Do Not Disturb may suppress toasts.
+Automatic warm-up is off by default. When enabled, it checks for 100% primary quota and a reset about one full window away (within five seconds). A full weekly quota alone does not trigger it. Both modes require fresh account and quota data and stop if the primary or weekly quota is exhausted.
 
-## Build and checks
+AIQuota verifies the account and saves a reservation before sending to prevent duplicate automatic requests across restarts. An `OK` reply confirms only that the request succeeded. AIQuota checks quota again about ten seconds later to see whether a new window started.
 
-Pull requests and pushes to main run the offline checks on Windows. Push a version tag such as `v0.1.0` to run checks, build the Windows x64 ZIP and publish it to GitHub Releases. Dependabot checks NuGet packages and GitHub Actions weekly.
+### Isolated warm-up and token usage
 
-Install the .NET 11 SDK, Visual Studio C++ x64 tools and Windows SDK. You can substitute `.sdk\dotnet.exe` for dotnet if the local SDK is present.
+Both manual and automatic warm-ups use Codex app-server to create an isolated ephemeral thread (`isolatedDynamicTools`). AIQuota leaves the base and developer instructions empty, loads no tools or execution environment, and sends only `Reply OK`. This requires a Codex CLI version that supports the experimental interface.
 
-```powershell
-dotnet build -r win-x64
-dotnet bin/Debug/net11.0-windows10.0.19041.0/win-x64/AIQuota.dll --check
-dotnet bin/Debug/net11.0-windows10.0.19041.0/win-x64/AIQuota.dll --check --live
-.\publish.ps1
-```
+Automatic selection looks for Luna first, then Nano, then a Mini model that supports `low` or lower reasoning effort. If none is available, AIQuota uses the last available model in the CLI list. It selects the lowest effort the chosen model supports. The CLI does not report prices, so this cannot guarantee the lowest cost.
 
-Debug checks cover quota parsing, reset detection, persistence, migration and simulated warm-up requests. Add `--overlay` to check warm-up button colors without sending requests. Add `--live` to query both signed-in CLIs. The release package is unsigned. Defender has previously blocked startup with event 1121. Follow your device security policy.
+With `gpt-6-luna` at `low` reasoning effort, one warm-up used **13 tokens** (8 input and 5 output).
+
+## How quota checks work
+
+AIQuota checks at startup and when a reset is due. Use **Refresh Now** for an immediate check.
+
+- **Live Codex readings** use the local `sessions` directory. AIQuota batches changes once per second and reads completed `token_count` events incrementally. Recent snapshots matching the active windows can update the displayed percentages. Hover over a changed percentage to see its source. A new deadline or an increase in remaining quota prompts an earlier CLI check. Warm-up and reset notifications rely on CLI readings.
+- **Background checks** run every minute for both services. With multiple known accounts, only local token totals update live.
+
+- **Codex** reads `account/rateLimits/read` from the local CLI app server. At 100%, AIQuota checks again after about ten seconds. It shows a countdown only once the remaining time actually decreases.
+- **Antigravity** runs `agy usage --json` and converts each bucket’s `remaining_fraction` to a percentage.
+- **Reset alerts** require an expired deadline followed by a new future deadline from the service. AIQuota groups resets from the same check and saves notification history before alerting.
+
+## Preferences and diagnostics
+
+The unencrypted `AIQuota.db` beside the executable stores preferences, reset notification state, the latest 20 warm-ups per account, usage, hashed account identifiers, session paths and read positions. Keep it private. Exit before updating or moving the app and preserve this database. If moving the folder, disable **Run at Startup** first and enable it again at the new location. On upgrade, AIQuota renames `usage.db` to `AIQuota.db` if the new file does not exist.
+
+On upgrade, AIQuota imports legacy `settings.json` and recoverable warm-up activity from the old log once. It keeps `settings.json.bak` after migration. Subsequent launches read settings and warm-up history from the database. `AIQuota.log` is for diagnostics only and retains recent entries when it reaches 5 MiB.

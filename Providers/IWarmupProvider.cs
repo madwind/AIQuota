@@ -6,5 +6,5 @@ interface IWarmupProvider
 {
     bool ReserveWarmup(Settings settings, Pool[] pools, long now);
     Task<WarmupOptions> AutomaticOptions(string? model, string? effort, CancellationToken token);
-    Task WarmupAsync(CancellationToken token, WarmupOptions options);
+    Task<string> WarmupAsync(CancellationToken token, WarmupOptions options);
 }

@@ -16,7 +16,8 @@ record Pool(string Id, string Name, decimal Remaining, long? Reset, int? WindowM
 }
 
 record Cycle(long? Reset, decimal Remaining, long? Notified);
-record WarmupRun(DateTimeOffset Time, WarmupOptions? Options, string Result);
+record WarmupRun(DateTimeOffset Time, WarmupOptions? Options, string Result, bool Automatic = false);
+record WarmupState(long Until);
 class Settings
 {
     public int? X { get; set; }
@@ -28,10 +29,25 @@ class Settings
     public string? AutomaticModel { get; set; }
     public string? AutomaticEffort { get; set; }
     public long WarmupUntil { get; set; }
-    public WarmupRun? LastAutomatic { get; set; }
-    public WarmupRun? LastManual { get; set; }
+    public string? WarmupAccount { get; set; }
+    public Dictionary<string, WarmupState> OtherAccounts { get; set; } = new();
+    public void SelectAccount(string key)
+    {
+        if (WarmupAccount == key) return;
+        // Associate the legacy reservation with the first identified account.
+        if (WarmupAccount != null)
+        {
+            OtherAccounts[WarmupAccount] = new(WarmupUntil);
+            OtherAccounts.Remove(key, out var state);
+            WarmupUntil = state?.Until ?? 0;
+            foreach (var id in Cycles.Keys.Where(k => k.StartsWith("Codex/", StringComparison.Ordinal)).ToArray())
+                Cycles.Remove(id);
+        }
+        WarmupAccount = key;
+    }
     public bool Toast { get; set; } = true;
     public bool Sound { get; set; } = true;
+    public string Language { get; set; } = Localization.English;
     public string Theme { get; set; } = "System";
     public Dictionary<string, Cycle> Cycles { get; set; } = new();
 }

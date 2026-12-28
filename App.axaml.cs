@@ -1,3 +1,4 @@
+using static AIQuota.Localization;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
@@ -16,11 +17,16 @@ public partial class App : Application
     readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromSeconds(1) };
     TrayIcon tray = null!;
     WarmupWindow? preview;
+    Task manualWarmup = Task.CompletedTask;
+    readonly SessionWatcher sessions = new();
+    Task localUpdate = Task.CompletedTask;
+    UsageWindow? usage;
     Reading Codex => readings.Single(r => r.Provider is IWarmupProvider);
     Overlay window = null!;
     bool quitting;
     readonly DispatcherTimer hover = new() { Interval = TimeSpan.FromMilliseconds(40) };
     readonly HoverState visibility = new();
+    bool warmupVisible;
     byte? appliedAlpha;
     bool moving;
 
@@ -29,15 +35,16 @@ public partial class App : Application
     public override void OnFrameworkInitializationCompleted()
     {
         if (ApplicationLifetime is not IClassicDesktopStyleApplicationLifetime desktop) return;
+        Localization.Language = settings.Language;
         tray = new();
         ApplyTheme();
         window = new Overlay();
         window.WarmupRequested += WarmUp;
+        window.UsageRequested += ShowUsage;
         Codex.WarmupChanged += () =>
         {
             if (quitting) return;
-            preview?.UpdateState();
-            tray.ToolTipText = "AIQuota · " + (Codex.WarmupProgress ?? "Codex" + Codex.Status);
+            UpdateWarmupUi();
             RenderOverlay();
         };
         Win32Properties.AddWndProcHookCallback(window, OnWindowMessage);
@@ -57,18 +64,23 @@ public partial class App : Application
         tray.Clicked += (_, _) => Toggle();
         TrayIcon.SetIcons(this, new TrayIcons { tray });
         tray.IsVisible = true;
-        Menu();
         if (!settings.Hidden) ShowQuota();
+        Menu();
         timer.Tick += (_, _) =>
         {
             if (window.IsVisible) window.Tick();
+            if (Codex.QuotaUnavailable) preview?.UpdateState();
             Refresh(false);
+            if (!Codex.Busy && localUpdate.IsCompleted && sessions.Drain() is { Length: > 0 } files)
+                localUpdate = UpdateLocal(files);
         };
         timer.Start();
+        localUpdate = Codex.ReadTokens(settings, stop.Token);
         Refresh(true);
         desktop.Exit += (_, _) =>
         {
             stop.Cancel();
+            sessions.Dispose();
             tray.Dispose();
         };
         base.OnFrameworkInitializationCompleted();
@@ -76,15 +88,17 @@ public partial class App : Application
 
     void Toggle()
     {
-        if (window.IsVisible)
-        {
-            hover.Stop();
-            window.Hide();
-        }
+        if (window.IsVisible) HideQuota();
         else ShowQuota();
         settings.Hidden = !window.IsVisible;
         State.Save(settings);
         Menu();
+    }
+
+    void HideQuota()
+    {
+        hover.Stop();
+        window.Hide();
     }
 
     void ShowQuota()
@@ -102,12 +116,12 @@ public partial class App : Application
     internal sealed class HoverState
     {
         long? entered;
-        public byte Sample(bool inside, long now)
+        public byte Sample(bool inside, long now, bool warmup = false)
         {
-            if (!inside)
+            if (warmup || !inside)
             {
                 entered = null;
-                return 153;
+                return warmup ? (byte)255 : (byte)153;
             }
             entered ??= now;
             return now - entered.Value >= 3000 ? (byte)255 : (byte)0;
@@ -118,7 +132,7 @@ public partial class App : Application
     {
         if (moving || !window.IsVisible || window.TryGetPlatformHandle() is not { } handle) return;
         var bounds = new PixelRect(window.Position, PixelSize.FromSize(window.Bounds.Size, window.RenderScaling));
-        var alpha = visibility.Sample(bounds.Contains(WindowsPlatform.CursorPosition()), Environment.TickCount64);
+        var alpha = visibility.Sample(bounds.Contains(WindowsPlatform.CursorPosition()), Environment.TickCount64, warmupVisible);
         if (alpha != appliedAlpha && WindowsPlatform.SetOverlayAlpha(handle.Handle, alpha))
             appliedAlpha = alpha;
     }
@@ -213,44 +227,114 @@ public partial class App : Application
             };
             (parent ?? menu).Items.Add(item);
         }
-        Add(settings.Hidden ? "Show Quota" : "Hide Quota", Toggle);
+        var toggle = new NativeMenuItem(window.IsVisible ? T("Hide Quota") : T("Show Quota"));
+        toggle.Click += (_, _) => Toggle();
+        menu.Items.Add(toggle);
+        var languages = new NativeMenu();
+        Add("English", () => ChangeLanguage(English), settings.Language == English, languages);
+        Add("简体中文", () => ChangeLanguage(Chinese), settings.Language == Chinese, languages);
+        menu.Items.Add(new NativeMenuItem(T("Language")) { Menu = languages });
         var themes = new NativeMenu();
         foreach (var theme in new[] { "System", "Light", "Dark" })
-            Add(theme == "System" ? "Use System Setting" : theme, () => { settings.Theme = theme; ApplyTheme(); },
+            Add(theme == "System" ? T("Use System Setting") : T(theme), () => { settings.Theme = theme; ApplyTheme(); },
                 settings.Theme == theme, themes);
-        menu.Items.Add(new NativeMenuItem("Theme") { Menu = themes });
+        menu.Items.Add(new NativeMenuItem(T("Theme")) { Menu = themes });
         menu.Items.Add(new NativeMenuItemSeparator());
-        Add("Codex Warm-Up…", WarmUp);
-        Add("Quota Reset Notifications", () => settings.Toast = !settings.Toast, settings.Toast);
-        Add("Notification Sound", () => settings.Sound = !settings.Sound, settings.Sound);
+        Add(T("Codex Warm-Up…"), WarmUp);
+        Add(T("Quota Reset Notifications"), () => settings.Toast = !settings.Toast, settings.Toast);
+        Add(T("Notification Sound"), () => settings.Sound = !settings.Sound, settings.Sound);
         var startup = WindowsPlatform.Startup;
-        Add("Run at Startup", () =>
+        Add(T("Run at Startup"), () =>
         {
-            try { WindowsPlatform.Startup = !startup; }
-            catch (Exception) { tray.ToolTipText = "AIQuota · Could not change startup setting"; }
+            try { WindowsPlatform.Startup = !startup; Log.Info($"Startup enabled={!startup}"); }
+            catch (Exception ex) { Log.Error("Startup change", ex); tray.ToolTipText = T("AIQuota · Could not change startup setting"); }
         }, startup);
         menu.Items.Add(new NativeMenuItemSeparator());
-        Add("Refresh Now", () => Refresh(true));
-        Add("Exit", Exit);
+        Add(T("Refresh Now"), () => Refresh(true));
+        Add(T("Usage history…"), () => ShowUsage(UsagePeriod.Day));
+        Add(T("Exit"), Exit);
         tray.Menu = menu;
     }
+
+    void ChangeLanguage(string language)
+    {
+        if (settings.Language == language) return;
+        Localization.Language = settings.Language = language;
+        RenderOverlay();
+        UpdateWarmupUi();
+        if (preview != null)
+        {
+            preview.Close();
+            WarmUp();
+        }
+        if (usage != null)
+        {
+            var period = usage.Period;
+            usage.Close();
+            ShowUsage(period);
+        }
+    }
+
+    void ShowUsage(UsagePeriod period)
+    {
+        if (usage == null)
+        {
+            usage = new UsageWindow(period, () => settings.WarmupAccount);
+            usage.Rebuilt += async () =>
+            {
+                await Codex.ReadTokens(settings, stop.Token, []);
+                if (!quitting) RenderOverlay();
+            };
+            usage.Closed += (_, _) => usage = null;
+            usage.Show();
+            return;
+        }
+        usage.SelectPeriod(period);
+        if (usage.WindowState == WindowState.Minimized) usage.WindowState = WindowState.Normal;
+        usage.Activate();
+    }
+
 
     void Refresh(bool force)
     {
         long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         foreach (var reading in readings)
             if (!reading.Busy && (force || now >= reading.Due))
+            {
                 reading.Running = Update(reading);
+            }
+            else if (force) Log.Info($"{reading.Provider.Name} refresh skipped, busy", reading.LogCategory);
     }
 
-    void RenderOverlay() => window.RenderData(readings, settings);
+    void RenderOverlay()
+    {
+        window.RenderData(readings, settings);
+        var pending = Codex.Warming || Codex.NeedsWarmup(settings);
+        if (pending == warmupVisible || quitting) return;
+        warmupVisible = pending;
+        if (settings.Hidden)
+        {
+            if (pending) ShowQuota();
+            else HideQuota();
+            Menu();
+        }
+        else UpdateHover();
+    }
+
+    void UpdateWarmupUi()
+    {
+        preview?.UpdateState();
+        var status = Codex.WarmupProgress is { } progress ? TranslateStatus(progress) : (Codex.SuggestWarmup(settings)
+            ? T("Codex warm-up recommended") : "Codex" + TranslateStatus(Codex.Status));
+        tray.ToolTipText = "AIQuota · " + status;
+    }
 
     bool SaveWarmup(Settings preferences)
     {
+        using var scope = new Log.Scope(Log.Category.Warmup);
         if (!State.Save(preferences)) return false;
         RenderOverlay();
-        tray.ToolTipText = Codex.SuggestWarmup(settings) ? "AIQuota · Codex warm-up recommended" :
-            "AIQuota · Codex" + Codex.Status;
+        UpdateWarmupUi();
         return true;
     }
 
@@ -264,25 +348,29 @@ public partial class App : Application
             return;
         }
         preview = new WarmupWindow(settings, Codex, SaveWarmup,
-            options => Codex.Running = Update(Codex, options));
+            options =>
+            {
+                if (!quitting && Codex.CanWarmUp)
+                    manualWarmup = Codex.WarmUpNow(settings, stop.Token, State.Save, options);
+            });
         preview.Closed += (_, _) => preview = null;
         preview.Show();
     }
 
-    async Task Update(Reading reading, WarmupOptions? options = null)
+    async Task UpdateLocal(string[] files)
     {
-        reading.Busy = true;
-        var task = options != null ? reading.WarmUpNow(settings, stop.Token, State.Save, options) : reading.Refresh(settings, stop.Token);
-        if (reading == Codex) preview?.UpdateState();
-        await task;
-        reading.Busy = false;
+        if (await Codex.ReadTokens(settings, stop.Token, files) && !quitting)
+            RenderOverlay();
+    }
+
+    async Task Update(Reading reading)
+    {
+        if (reading == Codex) sessions.Start(Codex.SessionHome);
+        var refresh = reading.Refresh(settings, stop.Token);
+        RenderOverlay();
+        await refresh;
         if (quitting) return;
-        if (reading == Codex)
-        {
-            preview?.UpdateState();
-            tray.ToolTipText = Codex.SuggestWarmup(settings) ? "AIQuota · Codex warm-up recommended" :
-                "AIQuota · Codex" + reading.Status;
-        }
+        if (reading == Codex) UpdateWarmupUi();
         RenderOverlay();
         Dispatcher.UIThread.Post(Fit, DispatcherPriority.Background);
     }
@@ -294,9 +382,11 @@ public partial class App : Application
         timer.Stop();
         hover.Stop();
         preview?.Close();
+        usage?.Close();
         window.Hide();
         stop.Cancel();
-        await Task.WhenAll(readings.Select(r => r.Running ?? Task.CompletedTask));
+        sessions.Dispose();
+        await Task.WhenAll(readings.Select(r => r.Running ?? Task.CompletedTask).Append(manualWarmup).Append(localUpdate));
         State.Save(settings);
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop) desktop.Shutdown();
     }

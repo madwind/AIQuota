@@ -3,12 +3,35 @@ namespace AIQuota;
 sealed class Reading(IQuotaProvider provider)
 {
     public IQuotaProvider Provider { get; } = provider;
+    public Log.Category LogCategory => Provider is CodexProvider ? Log.Category.Codex : Log.Category.System;
     public Pool[] Pools { get; private set; } = [];
+    readonly CodexTokens tokens = new();
+    public string SessionHome => tokens.Home;
+    Pool[]? localPools;
+    public Pool[] DisplayPools => localPools ?? Pools;
+    public Dictionary<string, TokenWindow> TokenWindows { get; private set; } = [];
     long observedAt;
     public bool IsStale { get; private set; }
     public bool WarmupBlocked => Provider is CodexProvider && CodexProvider.Exhausted(Pools);
+    string? account;
+    public bool AccountKnown => Provider is not CodexProvider || account != null;
+    public bool QuotaUnavailable => Provider is CodexProvider && (IsStale || account == null ||
+        CodexProvider.Primary(Pools) == null || DateTimeOffset.UtcNow.ToUnixTimeSeconds() - observedAt > 90);
+    internal WarmupRun[] WarmupHistory { get; private set; } = [];
+    internal void UseAccount(Settings settings, string? key, WarmupRun[]? history = null)
+    {
+        if (key != account)
+        {
+            localPools = null;
+            Pools = [];
+            TokenWindows = [];
+            WarmupHistory = history ?? [];
+        }
+        account = key;
+        if (key != null) settings.SelectAccount(key);
+    }
     public bool SuggestWarmup(Settings settings) => !settings.CodexWarmup && NeedsWarmup(settings);
-    public bool NeedsWarmup(Settings settings) => Provider is CodexProvider && !IsStale &&
+    public bool NeedsWarmup(Settings settings) => Provider is CodexProvider && !QuotaUnavailable && !Warming &&
         settings.WarmupUntil <= observedAt &&
         CodexProvider.WarmupDeadline(Pools, observedAt) != null;
 
@@ -23,6 +46,7 @@ sealed class Reading(IQuotaProvider provider)
 
     internal void UpdatePools(Pool[] pools, long now)
     {
+        localPools = null;
         Due = NextRefresh(pools, now);
         if (Provider is CodexProvider)
         {
@@ -56,104 +80,280 @@ sealed class Reading(IQuotaProvider provider)
         observedAt = now;
     }
 
+    internal bool ApplySnapshot(LocalSnapshot snapshot, long now)
+    {
+        // A session log does not identify the signed-in account. Keep CLI data authoritative.
+        var time = snapshot.Time.ToUnixTimeSeconds();
+        if (!AccountKnown || IsStale || time <= observedAt || time > now || time < now - 60) return false;
+        var display = DisplayPools.ToArray();
+        for (var i = 0; i < display.Length; i++)
+        {
+            var pool = display[i];
+            var limit = pool.Id.StartsWith("codex/primary/", StringComparison.Ordinal) ? snapshot.Primary :
+                pool.Id.StartsWith("codex/secondary/", StringComparison.Ordinal) ? snapshot.Secondary : null;
+            if (limit == null || limit.Minutes != pool.WindowMinutes || limit.Reset <= now) continue;
+            if (pool.Reset is not long reset || Math.Abs(limit.Reset - reset) > 5 ||
+                pool.FrozenSeconds != null || limit.Remaining > display[i].Remaining)
+            {
+                var oldDue = Due;
+                Due = Math.Min(Due, now);
+                return Due != oldDue;
+            }
+            display[i] = pool with { Remaining = limit.Remaining };
+        }
+        if (display.SequenceEqual(DisplayPools)) return false;
+        localPools = display;
+        return true;
+    }
+
+    internal async Task<bool> ReadTokens(Settings settings, CancellationToken token, string[]? changed = null)
+    {
+        var pools = Pools;
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        try
+        {
+            var previous = pools.ToDictionary(p => p.Id, p => settings.Cycles.GetValueOrDefault(Provider.Name + "/" + p.Id)?.Notified);
+            var key = account;
+            var (windows, snapshot) = await Task.Run(() =>
+            {
+                lock (tokens)
+                    return (tokens.Read(pools, previous, now, token, changed, key), tokens.Latest);
+            }, token);
+            if (Pools != pools || token.IsCancellationRequested) return false;
+            var update = windows.Count != TokenWindows.Count || windows.Any(pair => TokenWindows.GetValueOrDefault(pair.Key) != pair.Value);
+            TokenWindows = windows;
+            if (settings.OtherAccounts.Count == 0 && snapshot != null)
+                update |= ApplySnapshot(snapshot, now);
+            return update;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { return false; }
+        catch (Exception ex)
+        {
+            Log.Info($"Codex local token counts unavailable ({ex.GetType().Name})");
+            return false;
+        }
+    }
+
     public string Status { get; private set; } = " · Loading";
     public Task? Running;
-    public bool Busy;
+    public bool Busy => Refreshing || Warming;
+    int warming;
+    public bool Warming => Volatile.Read(ref warming) != 0;
+    public bool CanWarmUp => Provider is IWarmupProvider && !Warming && !WarmupBlocked && !QuotaUnavailable;
+    public bool Refreshing;
+    int manualRuns;
     public long Due;
     public event Action? WarmupChanged;
     public string? WarmupProgress { get; private set; }
 
-    public async Task WarmUpNow(Settings settings, CancellationToken token, Func<Settings, bool> save, WarmupOptions options)
+    public async Task WarmUpNow(Settings settings, CancellationToken token, Func<Settings, WarmupRun, bool> save, WarmupOptions options)
     {
-        if (Provider is not IWarmupProvider warmup || WarmupBlocked) return;
-        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        var end = Pools.FirstOrDefault(p => p.Id.StartsWith("codex/primary/", StringComparison.Ordinal))?.Reset;
-        // Avoid an automatic request immediately after a manual one, even on timeout.
-        settings.WarmupUntil = Math.Max(settings.WarmupUntil, Math.Max(now + 60, end ?? 0));
-        Status = "";
+        if (Provider is not IWarmupProvider warmup) return;
         await SendWarmup(warmup, settings, save, token, options);
     }
 
-    internal async Task<bool> SendWarmup(IWarmupProvider warmup, Settings settings, Func<Settings, bool> save,
+    internal async Task<bool> SendWarmup(IWarmupProvider warmup, Settings settings, Func<Settings, WarmupRun, bool> save,
         CancellationToken token, WarmupOptions? options = null)
     {
+        // Both entry points must acquire the slot before changing the reservation or history.
+        if (!CanWarmUp || token.IsCancellationRequested) return false;
+        if (options == null && (!settings.CodexWarmup || warmup is CodexProvider && !NeedsWarmup(settings))) return false;
+        if (Interlocked.CompareExchange(ref warming, 1, 0) != 0) return false;
+        try
+        {
+            if (options != null)
+            {
+                manualRuns++;
+                Status = "";
+            }
+            return await RunWarmup(warmup, settings, save, token, options);
+        }
+        finally
+        {
+            WarmupProgress = null;
+            Volatile.Write(ref warming, 0);
+            WarmupChanged?.Invoke();
+        }
+    }
+
+    async Task<bool> RunWarmup(IWarmupProvider warmup, Settings settings, Func<Settings, WarmupRun, bool> save,
+        CancellationToken token, WarmupOptions? options)
+    {
+        using var scope = new Log.Scope(Log.Category.Warmup);
         var automatic = options == null;
         var mode = automatic ? "Automatic" : "Manual";
         var time = DateTimeOffset.UtcNow;
-        bool Record(string result)
-        {
-            var run = new WarmupRun(time, options, result);
-            if (automatic) settings.LastAutomatic = run;
-            else settings.LastManual = run;
-            return save(settings);
-        }
+        var previousUntil = settings.WarmupUntil;
         var previous = Status;
+        var dispatched = false;
+        var originalHistory = WarmupHistory;
+        var earlier = originalHistory.Take(WarmupLog.Limit - 1).ToArray();
+        long? reset = null;
+        WarmupRun Record(string result, string? logged = null)
+        {
+            var run = new WarmupRun(time, options, result, automatic);
+            WarmupHistory = [run, .. earlier];
+            Log.Warmup($"{mode} warm-up finished: {logged ?? result}");
+            return logged == null ? run : run with { Result = logged };
+        }
+        void Progress(string message)
+        {
+            WarmupHistory = [new(time, options, message, automatic), .. earlier];
+            WarmupProgress = options is null ? $"{mode} · {message}" :
+                $"{mode} · {options.Model} · {options.Effort} · {message}";
+            WarmupChanged?.Invoke();
+        }
+        void Finish(string result, string? logged = null)
+        {
+            if (!dispatched) settings.WarmupUntil = previousUntil;
+            else
+            {
+                if (!automatic && reset == null)
+                    settings.WarmupUntil = Math.Max(settings.WarmupUntil, DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 60);
+                Due = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 10;
+            }
+            var run = Record(result, logged);
+            Status = logged != null ? previous : previous + " · " + result;
+            if (!save(settings, run)) Status += " · Save failed";
+        }
         Status = " · Warming up…";
         try
         {
             if (options == null)
             {
-                WarmupProgress = "Automatic · Loading models…";
-                WarmupChanged?.Invoke();
-                options = await Task.Run(() => warmup.AutomaticOptions(settings.AutomaticModel, settings.AutomaticEffort, token), token);
+                var model = settings.AutomaticModel;
+                var effort = model == null ? null : settings.AutomaticEffort;
+                Progress("Loading models…");
+                options = await Task.Run(() => warmup.AutomaticOptions(model, effort, token), token);
             }
             token.ThrowIfCancellationRequested();
-            // Save the reservation before sending. A timed-out request may still use quota.
-            if (!Record("Unconfirmed") && automatic)
+            if (warmup is CodexProvider)
             {
-                settings.LastAutomatic = new(time, options, "Skipped · Save failed");
+                Progress("Verifying account…");
+                var current = await CodexProvider.CurrentAccount(token);
+                if (current == null || current != account || QuotaUnavailable || WarmupBlocked)
+                {
+                    IsStale = true;
+                    Due = 0;
+                    Finish("Skipped · Refresh required");
+                    return false;
+                }
+                CodexProvider.ValidateOptions(options);
+            }
+            token.ThrowIfCancellationRequested();
+            var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            if (automatic)
+            {
+                // Use the quota snapshot time so model lookup latency cannot shift the window.
+                if (!warmup.ReserveWarmup(settings, Pools, observedAt) || (warmup is CodexProvider && settings.WarmupUntil <= now))
+                {
+                    settings.WarmupUntil = previousUntil;
+                    Status = previous;
+                    WarmupHistory = originalHistory;
+                    return false;
+                }
+            }
+            else
+            {
+                reset = CodexProvider.Primary(Pools)?.Reset;
+                if (reset <= now) reset = null;
+                settings.WarmupUntil = Math.Max(previousUntil, reset ?? now + 60);
+            }
+            // Keep a recovery entry on disk if the process exits before a reply arrives.
+            if (!save(settings, new(time, options, "Unconfirmed", automatic)))
+            {
+                settings.WarmupUntil = previousUntil;
+                Record("Skipped · Save failed");
                 Status = " · Save failed, warm-up skipped";
                 return false;
             }
-            WarmupProgress = $"{mode} · {options.Model} · {options.Effort} · Sending…";
-            WarmupChanged?.Invoke();
-            await Task.Run(() => warmup.WarmupAsync(token, options), token);
-            Status = previous + $" · Warmed up · {options.Model} · {options.Effort}";
-            if (!Record("Completed")) Status += " · Save failed";
-            Due = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 10;
+            Log.Warmup($"{mode} warm-up sending model={options.Model} effort={options.Effort}");
+            Progress("Sending…");
+            token.ThrowIfCancellationRequested();
+            var reply = await Task.Run(() =>
+            {
+                token.ThrowIfCancellationRequested();
+                dispatched = true;
+                return warmup.WarmupAsync(token, options);
+            }, token);
+            Finish(WarmupLog.Exchange(reply), WarmupLog.Exchange(reply, forLog: true));
             return true;
         }
         catch (Exception ex)
         {
-            Status = previous + (ex is FileNotFoundException ? " · CLI not found" : " · Warm-up failed");
-            var result = ex is WarmupSelectionUnavailableException ? "Skipped · Selection unavailable" :
-                options == null ? "Model lookup failed" : ex is OperationCanceledException ? "Unconfirmed" : "Failed";
-            if (!Record(result))
-                Status += " · Save failed";
+            Log.Error($"{mode} warm-up", ex);
+            if (ex is FileNotFoundException or WarmupStartException) dispatched = false;
+            Finish(dispatched ? "Unconfirmed" :
+                ex is WarmupSelectionUnavailableException ? "Skipped · Selection unavailable" :
+                ex is OperationCanceledException ? "Cancelled" :
+                options == null ? "Model lookup failed" : "Failed before sending");
             return false;
-        }
-        finally
-        {
-            WarmupProgress = null;
-            WarmupChanged?.Invoke();
         }
     }
 
     public async Task Refresh(Settings settings, CancellationToken token)
     {
+        using var scope = new Log.Scope(LogCategory);
         var started = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var runsAtStart = manualRuns;
         try
         {
-            var pools = await Task.Run(() => Provider.ReadAsync(token), token);
+            Refreshing = true;
+            Pool[] pools;
+            WarmupRun[]? history = null;
+            try
+            {
+                pools = await Task.Run(() => Provider.ReadAsync(token), token);
+                if (Provider is CodexProvider { AccountKey: string key } && key != account)
+                    history = await Task.Run(() => State.Warmups(key), token);
+            }
+            finally { Refreshing = false; }
             token.ThrowIfCancellationRequested();
+            // A manual warm-up can finish while the older quota query is still in flight.
+            var manualStarted = manualRuns != runsAtStart;
+            if (Provider is CodexProvider codex)
+            {
+                if (Warming && account != codex.AccountKey)
+                {
+                    IsStale = true;
+                    Due = 0;
+                    return;
+                }
+                UseAccount(settings, codex.AccountKey, history);
+            }
+            var followUp = manualStarted && !Warming ? Due : 0;
             UpdatePools(pools, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-            Status = "";
+            if (followUp > 0) Due = Math.Min(Due, followUp);
+            if (!manualStarted) Status = "";
+            foreach (var pool in pools)
+                Log.Info($"{Provider.Name} pool={pool.Id} remaining={pool.Remaining}% reset={pool.Reset} frozenSeconds={pool.FrozenSeconds}");
+            if (!AccountKnown)
+            {
+                Status = " · Account unavailable";
+                return;
+            }
             var changed = State.Observe(settings, Provider.Name, pools, started);
+            if (Provider is CodexProvider)
+            {
+                Refreshing = true;
+                TokenWindows = [];
+                try { await ReadTokens(settings, token); }
+                finally { Refreshing = false; }
+            }
             if (!State.Save(settings)) Status = " · Save failed";
             else if (changed.Count > 0)
             {
                 try { WindowsPlatform.Notify(settings, Provider.Name, changed); }
-                catch (Exception) { Status = " · Notification failed"; }
+                catch (Exception ex) { Log.Error($"{Provider.Name} notification", ex); Status = " · Notification failed"; }
             }
-            if (Provider is IWarmupProvider warmup &&
-                warmup.ReserveWarmup(settings, pools, DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
-            {
-                if (await SendWarmup(warmup, settings, State.Save, token)) return;
-            }
+            if (!manualStarted && Provider is IWarmupProvider warmup)
+                await SendWarmup(warmup, settings, State.Save, token);
         }
         catch (Exception ex)
         {
+            Log.Error($"{Provider.Name} refresh cancelled={token.IsCancellationRequested}", ex);
             IsStale = true;
+            if (manualRuns != runsAtStart) return;
             Due = NextRefresh(Pools, started);
             Status = Pools.Length > 0 ? " · Stale data" : ex switch
             {

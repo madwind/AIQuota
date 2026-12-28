@@ -1,7 +1,9 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Text;
 
 namespace AIQuota;
+
+sealed class WarmupStartException(Exception cause) : Exception("Could not start warm-up process", cause);
 
 static class Cli
 {
@@ -41,45 +43,66 @@ static class Cli
         }
     }
 
-    public static async Task Execute(string name, string arguments, CancellationToken token)
+    public static async Task<string> Execute(string name, string arguments, Func<Process, CancellationToken, Task<string>> read, CancellationToken token)
     {
-        var directory = Directory.CreateTempSubdirectory("AIQuota-");
+        DirectoryInfo directory;
+        try { directory = Directory.CreateTempSubdirectory("AIQuota-"); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new WarmupStartException(ex);
+        }
         try
         {
-            await RunProcess<object?>(name, arguments, null, token, directory.FullName);
+            return await RunProcess(name, arguments, read, token, directory.FullName);
         }
         finally
         {
             try { directory.Delete(); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Log.Error("Temporary directory cleanup", ex); }
         }
     }
 
     internal static async Task<T> RunProcess<T>(string name, string arguments,
-        Func<Process, CancellationToken, Task<T>>? read, CancellationToken token, string? directory = null)
+        Func<Process, CancellationToken, Task<T>> read, CancellationToken token, string? directory = null)
     {
+        var started = Environment.TickCount64;
+        if (name == "codex") Log.Info($"Codex command: codex {arguments}");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(TimeSpan.FromSeconds(30));
         var ct = timeout.Token;
-        using var p = Process.Start(new ProcessStartInfo(Resolve(name), arguments)
+        using var p = new Process { StartInfo = new ProcessStartInfo(Resolve(name), arguments)
         {
             CreateNoWindow = true, UseShellExecute = false, RedirectStandardInput = true,
             RedirectStandardOutput = true, RedirectStandardError = true,
             StandardInputEncoding = new UTF8Encoding(false), StandardOutputEncoding = Encoding.UTF8,
             WorkingDirectory = directory ?? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
-        }) ?? throw new InvalidOperationException();
+        }};
+        try
+        {
+            if (!p.Start()) throw new InvalidOperationException();
+        }
+        catch (Exception ex) when (directory != null)
+        {
+            throw new WarmupStartException(ex);
+        }
         using var cancel = ct.Register(() =>
         {
+            Log.Info($"CLI {name} pid={p.Id} stopping reason={(token.IsCancellationRequested ? "cancelled" : "timeout")}");
             try { if (!p.HasExited) p.Kill(true); }
-            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+                Log.Error($"CLI {name} termination", ex);
+            }
         });
         try
         {
-            var errors = p.StandardError.BaseStream.CopyToAsync(Stream.Null, ct);
+            var errors = name == "codex" ? CodexLog.ReadOutput(p.StandardError, p.Id, true, ct)
+                : p.StandardError.BaseStream.CopyToAsync(Stream.Null, ct);
             if (name == "agy") p.StandardInput.Close();
-            var result = read == null ? default! : await read(p, ct);
+            var result = await read(p, ct);
             if (name != "agy") p.StandardInput.Close();
-            await Task.WhenAll(p.WaitForExitAsync(ct), errors, p.StandardOutput.BaseStream.CopyToAsync(Stream.Null, ct));
+            var output = p.StandardOutput.BaseStream.CopyToAsync(Stream.Null, ct);
+            await Task.WhenAll(p.WaitForExitAsync(ct), errors, output);
             if (p.ExitCode != 0) throw new InvalidDataException();
             return result;
         }
@@ -90,6 +113,7 @@ static class Cli
                 try { p.Kill(true); } catch (InvalidOperationException) { }
                 await p.WaitForExitAsync();
             }
+            Log.Info($"CLI {name} pid={p.Id} exitCode={p.ExitCode} elapsedMs={Environment.TickCount64 - started}");
         }
     }
 }

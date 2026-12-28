@@ -1,28 +1,65 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 
 namespace AIQuota;
 
 static class State
 {
-    internal static readonly string FileName = Path.Combine(AppContext.BaseDirectory, "settings.json");
+    static bool loadFailed;
 
     public static Settings Load()
     {
         try
         {
-            var s = JsonSerializer.Deserialize(File.ReadAllBytes(FileName), QuotaJson.Default.Settings);
-            if (s?.Cycles != null)
+            return Load(UsageStore.DefaultPath, Path.Combine(AppContext.BaseDirectory, "settings.json"), Log.FileName);
+        }
+        catch (Exception ex)
+        {
+            // Do not overwrite a database we could not read with default preferences.
+            loadFailed = true;
+            Log.Error("Settings load", ex);
+            return new();
+        }
+    }
+
+    internal static Settings Load(string database, string legacyPath, string legacyLog)
+    {
+        using var db = new UsageStore(database);
+        if (db.LoadSettings() is { } existing)
+        {
+            UpgradeSettings(existing);
+            return existing;
+        }
+
+        var settings = File.Exists(legacyPath)
+            ? JsonSerializer.Deserialize(File.ReadAllBytes(legacyPath), QuotaJson.Default.Settings) ?? throw new JsonException()
+            : new Settings();
+        UpgradeSettings(settings);
+        db.Begin();
+        db.WriteSettings(settings);
+        if (settings.WarmupAccount is string current && File.Exists(legacyLog))
+        {
+            foreach (var key in settings.OtherAccounts.Keys.Append(current))
+                foreach (var run in WarmupLog.ImportLegacy(legacyLog, key, settings.OtherAccounts.Count == 0))
+                    db.WriteWarmup(key, run);
+        }
+        db.Commit();
+        if (File.Exists(legacyPath) && !File.Exists(legacyPath + ".bak"))
+        {
+            try { File.Move(legacyPath, legacyPath + ".bak"); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                UpgradeSettings(s);
-                return s;
+                Log.Error("Legacy settings backup", ex);
             }
         }
-        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { }
-        return new();
+        return settings;
     }
 
     internal static void UpgradeSettings(Settings settings)
     {
+        settings.OtherAccounts ??= new();
+        settings.Cycles ??= new();
+
+        if (settings.Language != Localization.Chinese) settings.Language = Localization.English;
         settings.Theme = settings.Theme switch
         {
             "\u6DF1\u8272" or "Dark" => "Dark",
@@ -39,15 +76,44 @@ static class State
         }
     }
 
-    public static bool Save(Settings settings)
+    public static bool Save(Settings settings) => Save(settings, null);
+
+    public static bool Save(Settings settings, WarmupRun? run)
+    {
+        if (loadFailed) return false;
+        try
+        {
+            Save(UsageStore.DefaultPath, settings, run);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.Error("Settings save", ex);
+            return false;
+        }
+    }
+
+    internal static void Save(string path, Settings settings, WarmupRun? run)
+    {
+        using var db = new UsageStore(path);
+        db.Begin();
+        db.WriteSettings(settings);
+        if (run != null && settings.WarmupAccount is string key) db.WriteWarmup(key, run);
+        db.Commit();
+    }
+
+    internal static WarmupRun[] Warmups(string account)
     {
         try
         {
-            File.WriteAllBytes(FileName + ".tmp", JsonSerializer.SerializeToUtf8Bytes(settings, QuotaJson.Default.Settings));
-            File.Move(FileName + ".tmp", FileName, true);
-            return true;
+            using var db = new UsageStore(UsageStore.DefaultPath);
+            return db.Warmups(account);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+        catch (Exception ex)
+        {
+            Log.Error("Warm-up history", ex);
+            return [];
+        }
     }
 
     public static List<Pool> Observe(Settings settings, string service, Pool[] pools, long now)
@@ -62,6 +128,7 @@ static class State
             if (previous?.Reset is long end && end <= now && pool.Reset is long next && next > now
                 && end > (sent ?? 0))
             {
+                Log.Info($"{service} reset pool={pool.Id} previous={end} next={next}");
                 changed.Add(pool);
                 sent = end;
             }

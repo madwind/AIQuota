@@ -7,6 +7,6 @@ $output = Join-Path $PSScriptRoot "bin/Release/publish-win-x64"
 & $dotnet publish "$PSScriptRoot/AIQuota.csproj" -c Release -r win-x64 -o $output "-p:Version=$Version"
 if ($LASTEXITCODE) { throw "Native AOT publish failed" }
 New-Item -ItemType Directory -Path $Destination -Force | Out-Null
-foreach ($file in "AIQuota.exe","libHarfBuzzSharp.dll","libSkiaSharp.dll") {
+foreach ($file in "AIQuota.exe","libHarfBuzzSharp.dll","libSkiaSharp.dll","e_sqlite3.dll") {
     Copy-Item -LiteralPath (Join-Path $output $file) -Destination $Destination -Force
 }
