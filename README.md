@@ -4,6 +4,8 @@
 
 AIQuota shows remaining Codex and Google Antigravity quotas, local reset times and countdowns in a floating panel on Windows x64. It keeps checking while the panel is hidden.
 
+At startup and hourly, AIQuota fetches [Codex reset announcements](https://raw.githubusercontent.com/vertopolkaLF/codex-minibar/main/data/codex-resets.json) from GitHub. The panel shows global resets and reset credits in local time. Hover over an announcement for timing details. The header counts down to the earliest upcoming global, 5-hour or 7-day reset. When the weekly quota is exhausted, only global and weekly resets count. Reset credits do not affect the countdown. Announcements disappear after 24 hours.
+
 ## Get started
 
 1. [Download AIQuota for Windows x64](https://github.com/madwind/AIQuota/releases/latest/download/AIQuota-win-x64.zip). Extract the executable and all DLLs together into a writable folder.
@@ -37,7 +39,7 @@ Choose **Warm Up** on the panel or **Codex Warm-Up…** in the tray. Leave **Aut
 
 **Warm Up Now** sends one request. **Each request consumes quota** and may start a new quota window. Check **Recent activity** for the latest 20 attempts for the current account and workspace. The panel becomes interactive when a warm-up is needed or running. Amber means recommended or pending. Green means automatic warm-up is enabled with no pending request.
 
-Automatic warm-up is off by default. When enabled, it checks for 100% primary quota and a reset about one full window away (within five seconds). A full weekly quota alone does not trigger it. Both modes require fresh account and quota data and stop if the primary or weekly quota is exhausted.
+Automatic warm-up is off by default. When enabled, either the 5-hour or weekly quota can trigger it independently if 100% remains and the next reset is within five seconds of a full window away. If both qualify at once, AIQuota sends one request. Both modes require fresh account and quota data and stop if the primary or weekly quota is exhausted.
 
 AIQuota verifies the account and saves a reservation before sending to prevent duplicate automatic requests across restarts. An `OK` reply confirms only that the request succeeded. AIQuota checks quota again about ten seconds later to see whether a new window started.
 

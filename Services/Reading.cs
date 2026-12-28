@@ -32,8 +32,7 @@ sealed class Reading(IQuotaProvider provider)
     }
     public bool SuggestWarmup(Settings settings) => !settings.CodexWarmup && NeedsWarmup(settings);
     public bool NeedsWarmup(Settings settings) => Provider is CodexProvider && !QuotaUnavailable && !Warming &&
-        settings.WarmupUntil <= observedAt &&
-        CodexProvider.WarmupDeadline(Pools, observedAt) != null;
+        CodexProvider.PendingWarmup(settings, Pools, observedAt) != null;
 
     static long NextRefresh(Pool[] pools, long now)
     {
@@ -184,6 +183,12 @@ sealed class Reading(IQuotaProvider provider)
         var mode = automatic ? "Automatic" : "Manual";
         var time = DateTimeOffset.UtcNow;
         var previousUntil = settings.WarmupUntil;
+        var previousWeekly = settings.WeeklyWarmupUntil;
+        void RestoreReservation()
+        {
+            settings.WarmupUntil = previousUntil;
+            settings.WeeklyWarmupUntil = previousWeekly;
+        }
         var previous = Status;
         var dispatched = false;
         var originalHistory = WarmupHistory;
@@ -205,7 +210,7 @@ sealed class Reading(IQuotaProvider provider)
         }
         void Finish(string result, string? logged = null)
         {
-            if (!dispatched) settings.WarmupUntil = previousUntil;
+            if (!dispatched) RestoreReservation();
             else
             {
                 if (!automatic && reset == null)
@@ -245,9 +250,12 @@ sealed class Reading(IQuotaProvider provider)
             if (automatic)
             {
                 // Use the quota snapshot time so model lookup latency cannot shift the window.
-                if (!warmup.ReserveWarmup(settings, Pools, observedAt) || (warmup is CodexProvider && settings.WarmupUntil <= now))
+                if (!warmup.ReserveWarmup(settings, Pools, observedAt) ||
+                    (warmup is CodexProvider &&
+                     (settings.WarmupUntil == previousUntil || settings.WarmupUntil <= now) &&
+                     (settings.WeeklyWarmupUntil == previousWeekly || settings.WeeklyWarmupUntil <= now)))
                 {
-                    settings.WarmupUntil = previousUntil;
+                    RestoreReservation();
                     Status = previous;
                     WarmupHistory = originalHistory;
                     return false;
@@ -258,11 +266,13 @@ sealed class Reading(IQuotaProvider provider)
                 reset = CodexProvider.Primary(Pools)?.Reset;
                 if (reset <= now) reset = null;
                 settings.WarmupUntil = Math.Max(previousUntil, reset ?? now + 60);
+                if (CodexProvider.Weekly(Pools)?.Reset is long weekly && weekly > now)
+                    settings.WeeklyWarmupUntil = Math.Max(previousWeekly, weekly);
             }
             // Keep a recovery entry on disk if the process exits before a reply arrives.
             if (!save(settings, new(time, options, "Unconfirmed", automatic)))
             {
-                settings.WarmupUntil = previousUntil;
+                RestoreReservation();
                 Record("Skipped · Save failed");
                 Status = " · Save failed, warm-up skipped";
                 return false;

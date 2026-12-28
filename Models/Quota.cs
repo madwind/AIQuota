@@ -17,7 +17,7 @@ record Pool(string Id, string Name, decimal Remaining, long? Reset, int? WindowM
 
 record Cycle(long? Reset, decimal Remaining, long? Notified);
 record WarmupRun(DateTimeOffset Time, WarmupOptions? Options, string Result, bool Automatic = false);
-record WarmupState(long Until);
+record WarmupState(long Until, long WeeklyUntil = 0);
 class Settings
 {
     public int? X { get; set; }
@@ -29,6 +29,7 @@ class Settings
     public string? AutomaticModel { get; set; }
     public string? AutomaticEffort { get; set; }
     public long WarmupUntil { get; set; }
+    public long WeeklyWarmupUntil { get; set; }
     public string? WarmupAccount { get; set; }
     public Dictionary<string, WarmupState> OtherAccounts { get; set; } = new();
     public void SelectAccount(string key)
@@ -37,9 +38,10 @@ class Settings
         // Associate the legacy reservation with the first identified account.
         if (WarmupAccount != null)
         {
-            OtherAccounts[WarmupAccount] = new(WarmupUntil);
+            OtherAccounts[WarmupAccount] = new(WarmupUntil, WeeklyWarmupUntil);
             OtherAccounts.Remove(key, out var state);
             WarmupUntil = state?.Until ?? 0;
+            WeeklyWarmupUntil = state?.WeeklyUntil ?? 0;
             foreach (var id in Cycles.Keys.Where(k => k.StartsWith("Codex/", StringComparison.Ordinal)).ToArray())
                 Cycles.Remove(id);
         }

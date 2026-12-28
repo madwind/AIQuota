@@ -20,6 +20,9 @@ public partial class App : Application
     Task manualWarmup = Task.CompletedTask;
     readonly SessionWatcher sessions = new();
     Task localUpdate = Task.CompletedTask;
+    Task resetUpdate = Task.CompletedTask;
+    DateTimeOffset nextResetCheck;
+    ResetNotice[] notices = [];
     UsageWindow? usage;
     Reading Codex => readings.Single(r => r.Provider is IWarmupProvider);
     Overlay window = null!;
@@ -69,12 +72,15 @@ public partial class App : Application
         timer.Tick += (_, _) =>
         {
             if (window.IsVisible) window.Tick();
+            if (resetUpdate.IsCompleted && DateTimeOffset.UtcNow >= nextResetCheck)
+                resetUpdate = RefreshResetNotices();
             if (Codex.QuotaUnavailable) preview?.UpdateState();
             Refresh(false);
             if (!Codex.Busy && localUpdate.IsCompleted && sessions.Drain() is { Length: > 0 } files)
                 localUpdate = UpdateLocal(files);
         };
         timer.Start();
+        resetUpdate = RefreshResetNotices();
         localUpdate = Codex.ReadTokens(settings, stop.Token);
         Refresh(true);
         desktop.Exit += (_, _) =>
@@ -84,6 +90,23 @@ public partial class App : Application
             tray.Dispose();
         };
         base.OnFrameworkInitializationCompleted();
+    }
+
+    async Task RefreshResetNotices()
+    {
+        nextResetCheck = DateTimeOffset.UtcNow.AddHours(1);
+        try
+        {
+            notices = await ResetNotice.Fetch(stop.Token);
+            Log.Info($"Codex reset feed entries={notices.Length} first={notices.FirstOrDefault()?.Time:O}", Log.Category.Codex);
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
+        catch (Exception ex)
+        {
+            Log.Error("Codex reset feed", ex);
+            return;
+        }
+        if (!quitting) RenderOverlay();
     }
 
     void Toggle()
@@ -308,7 +331,7 @@ public partial class App : Application
 
     void RenderOverlay()
     {
-        window.RenderData(readings, settings);
+        window.RenderData(readings, settings, notices);
         var pending = Codex.Warming || Codex.NeedsWarmup(settings);
         if (pending == warmupVisible || quitting) return;
         warmupVisible = pending;

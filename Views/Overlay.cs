@@ -10,6 +10,8 @@ sealed class Overlay : Window
 {
     readonly StackPanel strip = new() { Width = 184, Spacing = 16 };
     readonly List<(TextBlock Text, long End)> clocks = [];
+    readonly List<(TextBlock Text, ResetNotice Notice)> announcements = [];
+    (TextBlock Text, Pool[] Pools, ResetNotice[] Notices)? codexClock;
     public event Action? WarmupRequested;
     public event Action<UsagePeriod>? UsageRequested;
 
@@ -36,18 +38,37 @@ sealed class Overlay : Window
     static long? VisibleReset(Pool pool) =>
         pool.FrozenSeconds == null && pool.Reset is > 0 and <= 253402300799 ? pool.Reset : null;
 
-    internal static long? CodexReset(Pool[] pools)
+    internal static long? CodexReset(Pool[] pools, ResetNotice[]? notices = null, long now = 0)
     {
-        var windows = pools.Where(p => p.Id.StartsWith("codex/", StringComparison.Ordinal)
-            && p.WindowMinutes is 300 or 10080);
-        var exhaustedWeek = windows.FirstOrDefault(p => p.WindowMinutes == 10080 && p.Remaining <= 0);
-        return exhaustedWeek != null ? VisibleReset(exhaustedWeek) : windows.Min(VisibleReset);
+        long? next = null;
+        void Consider(long? time)
+        {
+            if (time > now && (next == null || time < next)) next = time;
+        }
+        foreach (var pool in pools)
+        {
+            if (!pool.Id.StartsWith("codex/", StringComparison.Ordinal) || pool.WindowMinutes is not (300 or 10080))
+                continue;
+            // A short reset alone cannot restore an exhausted weekly quota.
+            if (pool.WindowMinutes == 10080 && pool.Remaining <= 0)
+            {
+                next = null;
+                Consider(VisibleReset(pool));
+                break;
+            }
+            Consider(VisibleReset(pool));
+        }
+        foreach (var notice in notices ?? [])
+            if (!notice.Banked) Consider(notice.Time.ToUnixTimeSeconds());
+        return next;
     }
 
-    public void RenderData(IEnumerable<Reading> readings, Settings settings)
+    public void RenderData(IEnumerable<Reading> readings, Settings settings, ResetNotice[]? notices = null)
     {
         strip.Children.Clear();
         clocks.Clear();
+        codexClock = null;
+        announcements.Clear();
         foreach (var reading in readings)
         {
             var panel = new StackPanel { Spacing = 6 };
@@ -89,8 +110,8 @@ sealed class Overlay : Window
                 var indicator = Label(reading.Refreshing ? T("Refresh") : "", 12);
                 indicator.Margin = new Thickness(8, 0, 0, 0);
                 header.Children.Add(indicator);
-                if (!reading.Refreshing && !reading.IsStale && CodexReset(reading.DisplayPools) is long endTime)
-                    clocks.Add((indicator, endTime));
+                if (!reading.Refreshing && !reading.IsStale)
+                    codexClock = (indicator, reading.DisplayPools, notices ?? []);
             }
             else
             {
@@ -104,6 +125,18 @@ sealed class Overlay : Window
                 header.Children.Add(title);
             }
             panel.Children.Add(header);
+            if (reading.Provider is CodexProvider && notices != null)
+            {
+                foreach (var notice in notices)
+                {
+                    var row = Label("", 11, .85);
+                    row.TextWrapping = TextWrapping.NoWrap;
+                    var detail = notice.Before ? T("Expected by") : T("Reset announcement");
+                    ToolTip.SetTip(row, $"{detail} · {notice.Time.ToLocalTime():yyyy-MM-dd HH:mm:ss zzz}");
+                    announcements.Add((row, notice));
+                    panel.Children.Add(row);
+                }
+            }
             if (reading.Status.Length > 0)
             {
                 var status = Label(TranslateStatus(reading.Status).TrimStart(' ', '·'), 11, .85);
@@ -190,7 +223,18 @@ sealed class Overlay : Window
 
     public void Tick()
     {
-        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var utc = DateTimeOffset.UtcNow;
+        foreach (var (row, notice) in announcements)
+        {
+            row.IsVisible = notice.Time > utc.AddHours(-24);
+            if (!row.IsVisible) continue;
+            var kind = notice.Banked ? T("Reset credit") : T("Global reset");
+            var past = notice.Time <= utc ? T(" (past)") : "";
+            row.Text = $"{kind} · {notice.Time.ToLocalTime():MM-dd HH:mm}{past}";
+        }
+        long now = utc.ToUnixTimeSeconds();
+        if (codexClock is { } header)
+            header.Text.Text = CodexReset(header.Pools, header.Notices, now) is long next ? FormatTime(next - now) : "";
         foreach (var (text, end) in clocks)
             text.Text = FormatTime(end - now);
     }

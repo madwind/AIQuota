@@ -25,21 +25,30 @@ sealed class CodexProvider : IQuotaProvider, IWarmupProvider
          p.Id.StartsWith("codex/primary/", StringComparison.Ordinal) ||
          p.Id.StartsWith("codex/secondary/", StringComparison.Ordinal)));
 
-    internal static long? WarmupDeadline(Pool[] pools, long now)
+    internal static Pool? Weekly(Pool[] pools) => pools.FirstOrDefault(p =>
+        p.Id == "codex/secondary" || p.Id.StartsWith("codex/secondary/", StringComparison.Ordinal));
+
+    internal static WarmupState? PendingWarmup(Settings settings, Pool[] pools, long now)
     {
-        var primary = Primary(pools);
-        if (primary is not { Remaining: 100, Reset: long end, WindowMinutes: int minutes }
-            || minutes <= 0 || Exhausted(pools)) return null;
-        // Allow for second-level timestamps and small clock differences.
-        var expected = now + minutes * 60L;
-        return end >= expected - 5 && end <= expected + 5 ? end : null;
+        if (Exhausted(pools)) return null;
+        long Deadline(Pool? pool, long reservedUntil)
+        {
+            if (reservedUntil > now || pool is not { Remaining: 100, Reset: long end, WindowMinutes: int minutes }
+                || minutes <= 0) return 0;
+            // Allow for second-level timestamps and small clock differences.
+            var expected = now + minutes * 60L;
+            return end >= expected - 5 && end <= expected + 5 ? end : 0;
+        }
+        var primary = Deadline(Primary(pools), settings.WarmupUntil);
+        var weekly = Deadline(Weekly(pools), settings.WeeklyWarmupUntil);
+        return primary == 0 && weekly == 0 ? null : new(primary, weekly);
     }
 
     public bool ReserveWarmup(Settings settings, Pool[] pools, long now)
     {
-        var deadline = WarmupDeadline(pools, now);
-        if (!settings.CodexWarmup || settings.WarmupUntil > now || deadline is not long end) return false;
-        settings.WarmupUntil = end;
+        if (!settings.CodexWarmup || PendingWarmup(settings, pools, now) is not { } pending) return false;
+        if (pending.Until > 0) settings.WarmupUntil = pending.Until;
+        if (pending.WeeklyUntil > 0) settings.WeeklyWarmupUntil = pending.WeeklyUntil;
         return true;
     }
 

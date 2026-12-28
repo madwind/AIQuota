@@ -36,8 +36,17 @@ static class Checks
         if (overlay.GetLogicalDescendants().OfType<TextBlock>().Count(t => t.Text == "Refresh") != 1)
             throw new InvalidOperationException("Expected one provider refresh indicator");
         Localization.Language = Localization.Chinese;
-        overlay.RenderData(readings, new Settings());
+        overlay.RenderData(readings, new Settings(), [
+            new(DateTimeOffset.UtcNow.AddHours(-23), false, true),
+            new(DateTimeOffset.UtcNow.AddHours(-24), true, false)]);
         var translated = overlay.GetLogicalDescendants().ToArray();
+        var visible = translated.OfType<TextBlock>().Where(t => t.IsVisible).Select(t => t.Text).ToArray();
+        var announcement = translated.OfType<TextBlock>().Single(t => t.Text?.StartsWith("全局重置 · ") == true);
+        announcement.Measure(Size.Infinity);
+        if (!announcement.IsVisible || announcement.Text!.Contains("截止") || !announcement.Text.EndsWith("（已过期）") ||
+            announcement.TextWrapping != TextWrapping.NoWrap || announcement.DesiredSize.Width > 184 ||
+            visible.Any(t => t?.Contains("发放重置次数") == true))
+            throw new InvalidOperationException("Incorrect reset announcement");
         if (!translated.OfType<Button>().Any(b => Equals(b.Content, "预热")) ||
             !translated.OfType<TextBlock>().Any(t => t.Text == "刷新") ||
             !translated.OfType<TextBlock>().Any(t => t.Text == "5 小时") ||
@@ -220,6 +229,14 @@ static class Checks
             catch (InvalidDataException) { return true; }
             return false;
         }
+        var notices = ResetNotice.Parse("""
+            {"schema_version":2,"resets":[
+              {"type":"banked","reset_at":"2026-12-29T00:00:00Z"},
+              {"type":"forced","timing":"before","reset_at":"2026-12-28T00:00:00Z"}
+            ]}
+            """u8.ToArray());
+        Check(notices.Length == 2 && notices[0] == new ResetNotice(new(2026, 12, 28, 0, 0, 0, TimeSpan.Zero), false, true));
+        Check(notices[1].Banked && !notices[1].Before);
         var folder = Directory.CreateTempSubdirectory("AIQuota-check-");
         var sessions = folder.CreateSubdirectory("sessions");
         var sessionFile = Path.Combine(sessions.FullName, "test.jsonl");
@@ -238,6 +255,13 @@ static class Checks
             Check(Overlay.CodexReset([shortPool, week with { Remaining = 0, Reset = null }]) == null);
             Check(Overlay.CodexReset([shortPool with { FrozenSeconds = 18000 }, week]) == week.Reset);
             Check(Overlay.CodexReset([]) == null);
+            ResetNotice global = new(DateTimeOffset.FromUnixTimeSeconds(30000), false, true);
+            Check(Overlay.CodexReset([shortPool, week], [global], 20000) == 30000);
+            Check(Overlay.CodexReset([shortPool, week], [global], 30000) == shortPool.Reset);
+            Check(Overlay.CodexReset([shortPool, week], [global with { Banked = true }], 20000) == shortPool.Reset);
+            Check(Overlay.CodexReset([shortPool, week with { Reset = 25000 }], [global], 20000) == 25000);
+            Check(Overlay.CodexReset([shortPool, week with { Remaining = 0 }], [global], 20000) == 30000);
+            Check(Overlay.CodexReset([], [global], 20000) == 30000);
             Dictionary<string, long?> prior = new() { [shortPool.Id] = 20000 };
             File.WriteAllText(sessionFile, Usage(19999, 100) + new string('x', 130000) + "\n" +
                 Usage(20000, 125) + Usage(20001, 125) + Usage(20002, 150).TrimEnd());
@@ -483,7 +507,7 @@ static class Checks
         var alternate = CodexProvider.Parse(JsonElement.Parse("""
             {"rateLimits":{"primary":{"remainingPercent":100,"limit":500,"windowDurationMins":300,"resetsAt":19000}}}
             """));
-        Check(CodexProvider.WarmupDeadline(alternate, 1000) == 19000);
+        Check(CodexProvider.PendingWarmup(new(), alternate, 1000)?.Until == 19000);
         Check(CodexProvider.Primary([new("codex/primary", "primary", 42, 1500)])?.Reset == 1500);
         var accountA = CodexProvider.Identify(JsonElement.Parse("""{"account":{"email":"a@example.org","workspaceName":"A"}}"""))!;
         var accountB = CodexProvider.Identify(JsonElement.Parse("""{"account":{"email":"a@example.org","workspaceName":"B"}}"""))!;
@@ -534,7 +558,20 @@ static class Checks
         Check(!provider.ReserveWarmup(s, [full[0] with { Remaining = 99.99m }], 1000));
         Check(!provider.ReserveWarmup(s, [full[0] with { Reset = null }], 1000));
         Check(!provider.ReserveWarmup(s, [full[0] with { WindowMinutes = null }], 1000));
-        Check(!provider.ReserveWarmup(s, [full[1] with { Remaining = 100 }], 1000));
+        var weekly = full[1] with { Remaining = 100 };
+        var active = full[0] with { Remaining = 42 };
+        var independent = new Settings { CodexWarmup = true, WarmupUntil = 19000 };
+        independent.SelectAccount("A");
+        Check(!provider.ReserveWarmup(independent, [active, weekly], 1006));
+        Check(!provider.ReserveWarmup(independent, [active with { Remaining = 0 }, weekly], 1000));
+        Check(provider.ReserveWarmup(independent, [active, weekly], 1000));
+        Check(independent.WarmupUntil == 19000 && independent.WeeklyWarmupUntil == 605800);
+        independent.SelectAccount("B");
+        Check(provider.ReserveWarmup(independent, [full[0], weekly], 1000));
+        Check(!provider.ReserveWarmup(independent, [full[0], weekly], 1000));
+        independent.SelectAccount("A");
+        Check(!provider.ReserveWarmup(independent, [weekly], 1000));
+        Check(provider.ReserveWarmup(independent, [full[0] with { Reset = 37000 }, weekly], 19000));
         Check(!provider.ReserveWarmup(s, [full[0], full[1] with { Remaining = 0 }], 1000));
         var blocked = new Reading(provider);
         blocked.UpdatePools([full[0], full[1] with { Remaining = 0 }], 1000);
@@ -628,7 +665,7 @@ static class Checks
         preferences.CodexWarmup = true;
         var afterManual = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 10;
         Pool[] stillFull = [full[0] with { Reset = afterManual + 18000 }];
-        Check(CodexProvider.WarmupDeadline(stillFull, afterManual) != null);
+        Check(CodexProvider.PendingWarmup(new(), stillFull, afterManual) != null);
         Check(!provider.ReserveWarmup(preferences, stillFull, afterManual));
         concurrent.UpdatePools(stillFull, afterManual);
         await concurrent.WarmUpNow(preferences, default, (_, _) => true, choice);
