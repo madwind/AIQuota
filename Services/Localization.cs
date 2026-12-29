@@ -12,8 +12,6 @@ static class Localization
         ["Local tokens"] = "本机 Token",
         ["Local Codex snapshot · pending CLI confirmation"] = "Codex 本地快照 · 待 CLI 校准",
         ["Local sessions · all accounts"] = "本机会话 · 所有账号",
-        ["Since"] = "本期起于",
-        ["Last reset"] = "上期截至",
         ["Show Quota"] = "显示悬浮窗",
         ["Use System Setting"] = "跟随系统",
         ["Light"] = "浅色",

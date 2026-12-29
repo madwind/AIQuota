@@ -1,4 +1,4 @@
-param([string]$Destination = "$PSScriptRoot/dist", [string]$Version = "0.3.1")
+param([string]$Destination = "$PSScriptRoot/dist", [string]$Version = "0.3.2")
 
 $ErrorActionPreference = "Stop"
 $localSdk = Join-Path $PSScriptRoot ".sdk/dotnet.exe"

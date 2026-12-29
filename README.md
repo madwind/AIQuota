@@ -29,7 +29,7 @@ AIQuota imports existing session statistics into `AIQuota.db` on first launch. L
 
 AIQuota tracks 5-hour and weekly windows separately for each account using CLI readings. Usage percentages reflect the last observation. Early reset times are estimates. A sliding deadline at full quota does not open a new window. Gaps are filled from local snapshots and marked as inferred or possible early resets. Daily and monthly totals use local dates.
 
-Each active Codex window shows local token usage. Hover over **Local tokens** for the exact count, start time and, when available, usage for the last confirmed reset. AIQuota subtracts the window duration from the reset time and sums changes in each session's cumulative counter by event time.
+Each active Codex window shows local token usage. The overlay abbreviates counts with K, M and B. Click **Local tokens** to see exact counts in the table. AIQuota subtracts the window duration from the reset time and sums changes in each session's cumulative counter by event time.
 
 The counter reads `sessions` and `archived_sessions` under `CODEX_HOME` (default `~/.codex`) without uploading logs or saving conversations. Counts combine all accounts and exclude other devices, ephemeral sessions and files deleted before import. Windows can overlap. Avoid adding the counts together or converting them directly to quota percentages.
 

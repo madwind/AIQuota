@@ -127,6 +127,8 @@ static class Checks
                     throw new InvalidOperationException($"Header too wide: {title.Text} {header.DesiredSize.Width}");
                 var panel = (StackPanel)header.Parent!;
                 var open = panel.GetLogicalDescendants().OfType<Button>().Single(b => b.Content is DockPanel);
+                if (ToolTip.GetTip(open) != null)
+                    throw new InvalidOperationException("Unexpected local token tooltip");
                 open.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
                 if (opened != reading || selectedPeriod != (reading == readings[0] ? UsagePeriod.FiveHours : UsagePeriod.Week))
                     throw new InvalidOperationException("Incorrect usage window or period");
@@ -144,7 +146,7 @@ static class Checks
         sample.TokenWindows[pool.Id] = new(currentTokens, 100, now - 14400);
         overlay.RenderData([sample], new Settings());
         var active = overlay.GetLogicalDescendants().OfType<TextBlock>();
-        if (!active.Any(t => t.Text == "Local tokens") || !active.Any(t => t.Text == currentTokens.ToString("N0")))
+        if (!active.Any(t => t.Text == "Local tokens") || !active.Any(t => t.Text == "6.78M"))
             throw new InvalidOperationException("Missing local token count");
         if (!active.Any(t => t.Text == $"{DateTimeOffset.FromUnixTimeSeconds(now + 3600).ToLocalTime():MM-dd HH:mm}") ||
             active.Any(t => t.Text == "—"))
@@ -379,6 +381,7 @@ static class Checks
             Check(new CodexTokens(folder.FullName).Read([shortPool], prior, 20010, default)[shortPool.Id].Current == 55);
             Check(counter.Read([shortPool with { FrozenSeconds = 18000 }], prior, 20010, default)[shortPool.Id].Current == null);
             Check(Overlay.Compact(12000000) == "12M");
+            Check(Overlay.Compact(1_250_000_000) == "1.25B");
             using var watcher = new SessionWatcher();
             watcher.Start(folder.FullName);
             Check(watcher.Active);

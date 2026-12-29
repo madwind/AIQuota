@@ -182,18 +182,10 @@ sealed class Overlay : Window
         {
             var row = new DockPanel();
             row.Children.Add(Label(T("Local tokens"), 11, .78));
-            var value = Label(usage.Current?.ToString("N0") ?? "—", 11);
+            var value = Label(Compact(usage.Current), 11);
             value.HorizontalAlignment = HorizontalAlignment.Right;
             value.FontWeight = FontWeight.SemiBold;
             row.Children.Add(value);
-            var detail = T("Local sessions · all accounts");
-            if (usage.Current is long count && pool.Reset is long end && pool.WindowMinutes is int minutes)
-            {
-                var start = DateTimeOffset.FromUnixTimeSeconds(end - minutes * 60L).ToLocalTime();
-                detail += $"\n{T("Since")} {start:MM-dd HH:mm} · {count:N0}";
-            }
-            if (usage.Previous is long last && usage.PreviousEnd is long prior)
-                detail += $"\n{T("Last reset")} {DateTimeOffset.FromUnixTimeSeconds(prior).ToLocalTime():MM-dd HH:mm} · {last:N0}";
             var open = new Button
             {
                 Content = row, Padding = new Thickness(0), MinHeight = 0,
@@ -204,7 +196,6 @@ sealed class Overlay : Window
             };
             open.Click += (_, _) => UsageRequested?.Invoke(reading, pool.WindowMinutes == 10080
                 ? UsagePeriod.Week : UsagePeriod.FiveHours);
-            ToolTip.SetTip(open, detail + "\n" + T("Usage history…"));
             column.Children.Add(open);
         }
         pools.Children.Add(column);
