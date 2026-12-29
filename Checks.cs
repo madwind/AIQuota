@@ -614,15 +614,19 @@ static class Checks
         Check(Drag(-225, 767) == new PixelRect(-225, 767, 212, 300));
         Check(Drag(-225, 767, 1.5) == new PixelRect(-212, 780, 212, 300));
         var hover = new App.HoverState();
-        Check(hover.Sample(false, 0) == 153);
-        Check(hover.Sample(true, 10) == 0 && hover.Sample(true, 3009) == 0);
-        Check(hover.Sample(true, 3010) == 255 && hover.Sample(true, 5000) == 255);
-        Check(hover.Sample(false, 5010) == 153);
-        Check(hover.Sample(true, 5020) == 0 && hover.Sample(false, 7000) == 153);
-        Check(hover.Sample(true, 8020) == 0 && hover.Sample(true, 11020) == 255);
-        Check(hover.Sample(false, 12000, warmup: true) == 255);
-        Check(hover.Sample(true, 12001, warmup: true) == 255);
-        Check(hover.Sample(true, 16000) == 0 && hover.Sample(false, 16001) == 153);
+        var origin = new PixelPoint(0, 0);
+        var right = new PixelPoint(1, 0);
+        var down = new PixelPoint(1, 1);
+        Check(hover.Sample(null, 0) == 153);
+        Check(hover.Sample(origin, 10) == 0 && hover.Sample(origin, 809) == 0);
+        Check(hover.Sample(right, 810) == 0 && hover.Sample(right, 1609) == 0);
+        Check(hover.Sample(right, 1610) == 255 && hover.Sample(down, 1620) == 255);
+        Check(hover.Sample(origin, 1630) == 255 && hover.Sample(null, 1640) == 153);
+        Check(hover.Sample(origin, 1650) == 0 && hover.Sample(origin, 2449) == 0);
+        Check(hover.Sample(origin, 2450) == 255);
+        Check(hover.Sample(null, 5000, warmup: true) == 255);
+        Check(hover.Sample(origin, 5001, warmup: true) == 255);
+        Check(hover.Sample(origin, 6001) == 0 && hover.Sample(null, 6002) == 153);
         var provider = new CodexProvider();
         var full = CodexProvider.Parse(JsonElement.Parse("""
             {"rateLimits":{"limitId":"codex","primary":{"usedPercent":0,"windowDurationMins":300,"resetsAt":19000},

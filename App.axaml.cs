@@ -128,7 +128,7 @@ public partial class App : Application
     void ShowQuota()
     {
         if (quitting) return;
-        visibility.Sample(false, 0);
+        visibility.Sample(null, 0);
         appliedAlpha = null;
         window.Tick();
         window.Show();
@@ -139,16 +139,26 @@ public partial class App : Application
 
     internal sealed class HoverState
     {
-        long? entered;
-        public byte Sample(bool inside, long now, bool warmup = false)
+        PixelPoint? lastPosition;
+        long stationarySince;
+        bool interactive;
+
+        public byte Sample(PixelPoint? position, long now, bool warmup = false)
         {
-            if (warmup || !inside)
+            if (warmup || position is null)
             {
-                entered = null;
+                lastPosition = null;
+                interactive = false;
                 return warmup ? (byte)255 : (byte)153;
             }
-            entered ??= now;
-            return now - entered.Value >= 3000 ? (byte)255 : (byte)0;
+            if (interactive) return 255;
+            if (position != lastPosition)
+            {
+                lastPosition = position;
+                stationarySince = now;
+            }
+            interactive = now - stationarySince >= 800;
+            return interactive ? (byte)255 : (byte)0;
         }
     }
 
@@ -156,7 +166,8 @@ public partial class App : Application
     {
         if (moving || !window.IsVisible || window.TryGetPlatformHandle() is not { } handle) return;
         var bounds = new PixelRect(window.Position, PixelSize.FromSize(window.Bounds.Size, window.RenderScaling));
-        var alpha = visibility.Sample(bounds.Contains(WindowsPlatform.CursorPosition()), Environment.TickCount64, warmupVisible);
+        var cursor = WindowsPlatform.CursorPosition();
+        var alpha = visibility.Sample(bounds.Contains(cursor) ? cursor : null, Environment.TickCount64, warmupVisible);
         if (alpha != appliedAlpha && WindowsPlatform.SetOverlayAlpha(handle.Handle, alpha))
             appliedAlpha = alpha;
     }

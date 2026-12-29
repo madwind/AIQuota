@@ -15,7 +15,7 @@ At startup and hourly, AIQuota checks the [GPT Resets status API](https://gpt-re
 ## Use the panel
 
 - **Show or hide** the panel by clicking the tray icon. Right-click for **Refresh Now**, **Theme**, **Run at Startup**, notification options and **Exit**.
-- **Move the panel** by holding the pointer over its location for three seconds. It disappears at first so clicks pass through, then becomes opaque and draggable. It snaps to screen edges and remembers its position.
+- **Move the panel** by holding the pointer still over its location for 0.8 seconds. The panel hides so clicks pass through, then stays opaque and interactive until the pointer leaves. It returns to its usual translucency on exit and restarts the timer on re-entry. It snaps to screen edges and remembers its position.
 - **Read the quota** as a percentage remaining. Hover over a reset date for seconds and the time zone, or a provider name for the next check. A dash means no active deadline is available. If a check fails, the panel marks previous readings as stale and hides their timers.
 - **Control alerts** with **Quota Reset Notifications** and **Notification Sound** independently. If pop-ups are missing, check Windows notification settings and Do Not Disturb.
 
