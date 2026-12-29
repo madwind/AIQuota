@@ -12,7 +12,7 @@ static class Checks
     public static void CheckOverlay()
     {
         AppBuilder.Configure<Application>().UseWin32().UseSkia().UseHarfBuzz().SetupWithoutStarting();
-        var usageWindow = new UsageWindow(UsagePeriod.FiveHours);
+        var usageWindow = new UsageWindow(UsagePeriod.FiveHours, new Reading(new CodexProvider()).CreateUsageSource());
         var actions = usageWindow.GetLogicalDescendants().OfType<Button>().ToArray();
         var rebuildButton = actions.Single(b => Equals(b.Content, "Rebuild…"));
         var cancelRebuild = actions.Single(b => Equals(b.Content, "Cancel"));
@@ -26,6 +26,12 @@ static class Checks
         if (!usageLabels.Contains("64%") || !usageLabels.Any(t => t?.Contains("Early?") == true))
             throw new InvalidOperationException("Missing usage history details");
         usageWindow.Close();
+        var agyUsage = new UsageWindow(UsagePeriod.Week, new Reading(new AntigravityProvider()).CreateUsageSource());
+        agyUsage.RenderRows([new(DateTime.Today.AddDays(-6), DateTime.Today.AddDays(1), new(402, 400, 0, 2, 0))]);
+        if (!agyUsage.Title!.Contains("Antigravity") ||
+            agyUsage.GetLogicalDescendants().OfType<Button>().Any(b => b.IsVisible && Equals(b.Content, "Rebuild…")))
+            throw new InvalidOperationException("Invalid Antigravity usage window");
+        agyUsage.Close();
         var overlay = new Overlay();
         Reading[] readings = [new(new CodexProvider()), new(new AntigravityProvider())];
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -33,33 +39,60 @@ static class Checks
         readings[0].UpdatePools([new("codex/primary/5h", "5h", 100, now + 17970, 300)], now - 30);
         readings[0].Refreshing = true;
         overlay.RenderData(readings, new Settings());
+        Reading? requested = null;
+        overlay.WarmupRequested += reading => requested = reading;
+        var buttons = overlay.GetLogicalDescendants().OfType<Button>().Where(b => Equals(b.Content, "Warm Up")).ToArray();
+        if (buttons.Length != 2 || !overlay.GetLogicalDescendants().OfType<TextBlock>().Any(t => t.Text == "Antigravity"))
+            throw new InvalidOperationException("Missing Antigravity controls");
+        buttons[1].RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+        if (requested != readings[1]) throw new InvalidOperationException("Wrong warm-up provider");
         if (overlay.GetLogicalDescendants().OfType<TextBlock>().Count(t => t.Text == "Refresh") != 1)
             throw new InvalidOperationException("Expected one provider refresh indicator");
         Localization.Language = Localization.Chinese;
-        overlay.RenderData(readings, new Settings(), [
-            new(DateTimeOffset.UtcNow.AddHours(-23), false, true),
-            new(DateTimeOffset.UtcNow.AddHours(-24), true, false)]);
+        var target = DateTimeOffset.UtcNow.AddHours(1);
+        readings[0].ResetNotices = [new(target, false), new(target.AddHours(1), true)];
+        overlay.RenderData(readings, new Settings());
+        if (overlay.GetLogicalDescendants().OfType<TextBlock>().Count(t =>
+                t.IsVisible && t.Text?.StartsWith("全局重置 · ") == true) != 2)
+            throw new InvalidOperationException("Expected both reset notices");
+        var scheduled = overlay.GetLogicalDescendants().OfType<TextBlock>()
+            .Single(t => t.Text == $"全局重置 · {target.ToLocalTime():MM-dd HH:mm}");
+        scheduled.Measure(Size.Infinity);
+        if (!scheduled.IsVisible || scheduled.TextWrapping != TextWrapping.NoWrap || scheduled.DesiredSize.Width > 184)
+            throw new InvalidOperationException("Incorrect scheduled reset");
+        readings[0].ResetNotices = [new(DateTimeOffset.UtcNow.AddMinutes(-1), true), new(target, false)];
+        overlay.RenderData(readings, new Settings());
+        if (overlay.GetLogicalDescendants().OfType<TextBlock>().Single(t => t.IsVisible && t.Text?.StartsWith("全局重置 · ") == true).Text != scheduled.Text)
+            throw new InvalidOperationException("Expired watch still visible");
+        readings[0].ResetNotices = [new(target, true)];
+        overlay.RenderData(readings, new Settings());
         var translated = overlay.GetLogicalDescendants().ToArray();
-        var visible = translated.OfType<TextBlock>().Where(t => t.IsVisible).Select(t => t.Text).ToArray();
-        var announcement = translated.OfType<TextBlock>().Single(t => t.Text?.StartsWith("全局重置 · ") == true);
-        announcement.Measure(Size.Infinity);
-        if (!announcement.IsVisible || announcement.Text!.Contains("截止") || !announcement.Text.EndsWith("（已过期）") ||
-            announcement.TextWrapping != TextWrapping.NoWrap || announcement.DesiredSize.Width > 184 ||
-            visible.Any(t => t?.Contains("发放重置次数") == true))
-            throw new InvalidOperationException("Incorrect reset announcement");
+        var watch = translated.OfType<TextBlock>().Single(t =>
+            t.Text == $"全局重置 · {target.ToLocalTime():MM-dd HH:mm}（未确认）");
+        watch.Measure(Size.Infinity);
+        if (!watch.IsVisible || watch.TextWrapping != TextWrapping.NoWrap || watch.DesiredSize.Width > 184)
+            throw new InvalidOperationException("Incorrect watch expiry display");
         if (!translated.OfType<Button>().Any(b => Equals(b.Content, "预热")) ||
             !translated.OfType<TextBlock>().Any(t => t.Text == "刷新") ||
             !translated.OfType<TextBlock>().Any(t => t.Text == "5 小时") ||
             Localization.TranslateStatus(" · Skipped · Save failed") != " · 已跳过 · 保存失败")
             throw new InvalidOperationException("Chinese quota display failed");
         Localization.Language = Localization.English;
+        readings[0].ResetNotices = [new(target, true)];
+        overlay.RenderData(readings, new Settings());
+        var englishWatch = overlay.GetLogicalDescendants().OfType<TextBlock>()
+            .Single(t => t.Text?.EndsWith("(unconfirmed)") == true);
+        englishWatch.Measure(Size.Infinity);
+        if (englishWatch.DesiredSize.Width > 184)
+            throw new InvalidOperationException($"Watch width {englishWatch.DesiredSize.Width}");
+        readings[0].ResetNotices = [];
         readings[0].Refreshing = false;
         foreach (var (enabled, pending) in new[] { (false, true), (true, true), (true, false), (false, false) })
         {
-            overlay.RenderData(readings, new Settings { CodexWarmup = enabled, WarmupUntil = pending ? 0 : now + 60 });
+            overlay.RenderData(readings, new Settings { Warmups = { ["codex"] = new(enabled) }, WarmupUntil = pending ? 0 : now + 60 });
             var labels = overlay.GetLogicalDescendants().OfType<TextBlock>();
             if (labels.Any(t => t.Text is "Refresh" or "Refreshing…")) throw new InvalidOperationException("Stale refresh indicator");
-            var button = overlay.GetLogicalDescendants().OfType<Button>().Single(b => Equals(b.Content, "Warm Up"));
+            var button = overlay.GetLogicalDescendants().OfType<Button>().First(b => Equals(b.Content, "Warm Up"));
             var color = (button.Background as ISolidColorBrush)?.Color;
             if (pending ? color != Color.Parse("#FFAD32") :
                 enabled ? color != Color.Parse("#087865") : color == Color.Parse("#087865") || color == Color.Parse("#FFAD32"))
@@ -70,16 +103,34 @@ static class Checks
             if (labels.Any(t => t.Text == "Auto")) throw new InvalidOperationException("Unexpected Auto badge");
         }
         readings[0].UpdatePools([new("codex/primary/5h", "5h", 50, now + 3600, 300)], now);
-        foreach (var refreshing in new[] { false, true, false })
+        readings[1].UpdatePools([new("weekly", "Weekly", 70, now + 5 * 86400, 10080)], now);
+        foreach (var reading in readings)
+            reading.TokenWindows[reading.Pools[0].Id] = new(500, null, null);
+        Reading? opened = null;
+        UsagePeriod selectedPeriod = default;
+        overlay.UsageRequested += (reading, period) => (opened, selectedPeriod) = (reading, period);
+        foreach (var refreshing in new Reading?[] { null, readings[0], readings[1], null })
         {
-            readings[0].Refreshing = refreshing;
+            foreach (var reading in readings) reading.Refreshing = reading == refreshing;
             overlay.RenderData(readings, new Settings());
             overlay.Tick();
-            var title = overlay.GetLogicalDescendants().OfType<TextBlock>().Single(t => t.Text == "Codex");
-            var header = (DockPanel)title.Parent!;
-            var indicator = header.Children.OfType<TextBlock>().Single(t => t != title);
-            if (refreshing ? indicator.Text != "Refresh" : indicator.Text?.Split(':').Length != 3)
-                throw new InvalidOperationException("Expected inline refresh or countdown");
+            foreach (var reading in readings)
+            {
+                var title = overlay.GetLogicalDescendants().OfType<TextBlock>().Single(t => t.Text == reading.Provider.DisplayName);
+                var header = (DockPanel)title.Parent!;
+                var indicator = header.Children.OfType<TextBlock>().Single(t => t != title);
+                if (reading.Refreshing ? indicator.Text != "Refresh" :
+                    reading == readings[0] ? indicator.Text?.Split(':').Length != 3 : indicator.Text?.Contains('d') != true)
+                    throw new InvalidOperationException("Wrong provider refresh or countdown");
+                header.Measure(Size.Infinity);
+                if (header.DesiredSize.Width > 184)
+                    throw new InvalidOperationException($"Header too wide: {title.Text} {header.DesiredSize.Width}");
+                var panel = (StackPanel)header.Parent!;
+                var open = panel.GetLogicalDescendants().OfType<Button>().Single(b => b.Content is DockPanel);
+                open.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                if (opened != reading || selectedPeriod != (reading == readings[0] ? UsagePeriod.FiveHours : UsagePeriod.Week))
+                    throw new InvalidOperationException("Incorrect usage window or period");
+            }
         }
         var sample = new Reading(new CodexProvider());
         var pool = new Pool("test", "Test", 90, null, 300);
@@ -89,10 +140,11 @@ static class Checks
             throw new InvalidOperationException("Missing reset should hide both times");
         pool = pool with { Reset = now + 3600 };
         sample.UpdatePools([pool], now);
-        sample.TokenWindows[pool.Id] = new(12000000, 100, now - 14400);
+        const long currentTokens = 6_781_234;
+        sample.TokenWindows[pool.Id] = new(currentTokens, 100, now - 14400);
         overlay.RenderData([sample], new Settings());
         var active = overlay.GetLogicalDescendants().OfType<TextBlock>();
-        if (!active.Any(t => t.Text == "Local tokens") || !active.Any(t => t.Text == "12M"))
+        if (!active.Any(t => t.Text == "Local tokens") || !active.Any(t => t.Text == currentTokens.ToString("N0")))
             throw new InvalidOperationException("Missing local token count");
         if (!active.Any(t => t.Text == $"{DateTimeOffset.FromUnixTimeSeconds(now + 3600).ToLocalTime():MM-dd HH:mm}") ||
             active.Any(t => t.Text == "—"))
@@ -107,6 +159,15 @@ static class Checks
             overlay.Show();
             if (!overlay.IsVisible || overlay.Bounds.Width < 184 || overlay.Bounds.Height <= 0)
                 throw new InvalidOperationException("Quota panel did not open");
+            foreach (var title in overlay.GetLogicalDescendants().OfType<TextBlock>().Where(t => t.Text is "Codex" or "Antigravity"))
+            {
+                var header = (DockPanel)title.Parent!;
+                var indicator = header.Children.OfType<TextBlock>().Single(t => t != title);
+                var width = indicator.Bounds.Width;
+                indicator.Measure(Size.Infinity);
+                if (indicator.DesiredSize.Width - indicator.Margin.Left > width + 1)
+                    throw new InvalidOperationException($"Clipped countdown for {title.Text}: {width} available");
+            }
             var hwnd = overlay.TryGetPlatformHandle()!.Handle;
             foreach (byte alpha in new byte[] { 153, 0, 255, 153 })
                 if (!WindowsPlatform.SetOverlayAlpha(hwnd, alpha) || !WindowsPlatform.CheckOverlayAlpha(hwnd, alpha))
@@ -115,6 +176,32 @@ static class Checks
             if (overlay.IsVisible) throw new InvalidOperationException("Quota panel did not hide");
         }
         overlay.Close();
+        var agyPrefs = new Settings { Warmups = { ["codex"] = new(false, "codex-only") } };
+        readings[1].UpdatePools([new("gemini", "Gemini", 100, now + 3600)], now);
+        WarmupOptions? agyRequest = null;
+        var agyDialog = new WarmupWindow(agyPrefs, readings[1], _ => true, o => agyRequest = o);
+        agyDialog.SetModels(AntigravityProvider.ParseModels("gemini-helium-high\tHigh\ngemini-helium-low\tLow\n"));
+        var agyControls = agyDialog.GetLogicalDescendants().ToArray();
+        var choices = agyControls.OfType<ComboBox>().ToArray();
+        choices[0].SelectedIndex = 1;
+        choices[1].SelectedItem = "high";
+        agyControls.OfType<ToggleSwitch>().Single().IsChecked = true;
+        if (agyDialog.Title != "Antigravity Warm-Up" || agyRequest != null || agyPrefs.Warmups["agy"] != new WarmupPreferences(true, "gemini-helium", "high") ||
+            agyPrefs.Warmups["codex"] != new WarmupPreferences(false, "codex-only"))
+            throw new InvalidOperationException("Antigravity warm-up preferences are not independent");
+        var agySend = agyControls.OfType<Button>().Single(b => Equals(b.Content, "Warm Up Now"));
+        readings[1].Refreshing = true;
+        agyDialog.UpdateState();
+        if (!agySend.IsEnabled || choices.Any(c => !c.IsEnabled) || !agyControls.OfType<ToggleSwitch>().Single().IsEnabled)
+            throw new InvalidOperationException("Quota refresh disrupted AGY warm-up");
+        agySend.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+        if (agyRequest == null || AntigravityProvider.ModelId(agyRequest) != "gemini-helium-high")
+            throw new InvalidOperationException("Wrong AGY model");
+        readings[1].Refreshing = false;
+        readings[1].UpdatePools([new("gemini", "Gemini", 0, now + 3600)], now);
+        agyDialog.UpdateState();
+        if (agySend.IsEnabled) throw new InvalidOperationException("Exhausted AGY quota allowed warm-up");
+        agyDialog.Close();
         var prefs = new Settings();
         WarmupOptions? submitted = null;
         int sends = 0, saves = 0;
@@ -135,12 +222,12 @@ static class Checks
         if (saves != 0 || controls.OfType<Button>().Any(b => Equals(b.Content, "Save")))
             throw new InvalidOperationException("Unexpected save during setup");
         selectors[0].SelectedIndex = 1;
-        if (saves != 1 || prefs.AutomaticModel != null || selectors[0].SelectedIndex != 0)
+        if (saves != 1 || prefs.Warmups["codex"].Model != null || selectors[0].SelectedIndex != 0)
             throw new InvalidOperationException("Failed save did not restore selection");
         selectors[0].SelectedIndex = 1;
         selectors[1].SelectedItem = "medium";
         controls.OfType<ToggleSwitch>().Single().IsChecked = true;
-        if (!prefs.CodexWarmup || prefs.AutomaticModel != "first" || prefs.AutomaticEffort != "medium" ||
+        if (prefs.Warmups["codex"] != new WarmupPreferences(true, "first", "medium") ||
             sends != 0 || saves != 4)
             throw new InvalidOperationException("Auto-save did not persist changes independently");
         readings[0].Refreshing = true;
@@ -190,30 +277,33 @@ static class Checks
     sealed class TestProvider : IQuotaProvider, IWarmupProvider
     {
         public string Name => "Test";
+        public WarmupProfile Profile { get; } = new CodexProvider().Profile;
         public int Calls;
         public int Reservations;
         public bool MissingModel;
         public bool MissingCli;
         public TaskCompletionSource? Gate;
         public Task<Pool[]> ReadAsync(CancellationToken token) => throw new NotSupportedException();
-        public bool ReserveWarmup(Settings settings, Pool[] pools, long now)
+        public WarmupReservation? Reserve(Settings settings, Pool[] pools, long observedAt, bool automatic)
         {
+            if (!automatic) return CodexProvider.ReserveManual(settings, pools);
             Reservations++;
-            if (!settings.CodexWarmup) return false;
-            settings.WarmupUntil = now + 18000;
-            return true;
+            if (!Profile.Read(settings).Enabled) return null;
+            var previous = settings.WarmupUntil;
+            settings.WarmupUntil = observedAt + 18000;
+            return new(() => settings.WarmupUntil = previous);
         }
         public Task<WarmupOptions> AutomaticOptions(string? model, string? effort, CancellationToken token) =>
             MissingModel ? Task.FromException<WarmupOptions>(new WarmupSelectionUnavailableException()) :
                 Task.FromResult(new WarmupOptions(model!, effort!));
-        public async Task<string> WarmupAsync(CancellationToken token, WarmupOptions options)
+        public async Task<WarmupReply> WarmupAsync(CancellationToken token, WarmupOptions options)
         {
             if (MissingCli) throw new FileNotFoundException();
             Calls++;
-            if (Gate != null) { await Gate.Task; return "Different reply"; }
+            if (Gate != null) { await Gate.Task; return new("Different reply"); }
             return Calls == 1 && options == new WarmupOptions("test-model", "medium") ||
             Calls == 3 && options == new WarmupOptions("automatic-model", "low")
-                ? "OK" : throw new IOException();
+                ? new WarmupReply("OK") : throw new IOException();
         }
     }
 
@@ -229,14 +319,30 @@ static class Checks
             catch (InvalidDataException) { return true; }
             return false;
         }
+        var asOf = DateTimeOffset.UnixEpoch;
         var notices = ResetNotice.Parse("""
-            {"schema_version":2,"resets":[
-              {"type":"banked","reset_at":"2026-12-29T00:00:00Z"},
-              {"type":"forced","timing":"before","reset_at":"2026-12-28T00:00:00Z"}
-            ]}
-            """u8.ToArray());
-        Check(notices.Length == 2 && notices[0] == new ResetNotice(new(2026, 12, 28, 0, 0, 0, TimeSpan.Zero), false, true));
-        Check(notices[1].Banked && !notices[1].Before);
+            {"data":{"scheduled_reset":{"reset_type":"full","scheduled_for":"1970-01-01T09:00:00+08:00"},
+                     "active_watch":{"reset_type":"full","expires_at":"1970-01-03T00:00:00Z"}}}
+            """u8.ToArray(), asOf);
+        Check(notices.SequenceEqual([new ResetNotice(asOf.AddHours(1), false), new ResetNotice(asOf.AddDays(2), true)]));
+        Check(Overlay.NextReset([], notices) == 3600);
+        foreach (var scheduledJson in new[] {
+            "null", "{}", """{"reset_type":"full","scheduled_for":null}""",
+            """{"reset_type":"full","scheduled_for":"invalid"}""",
+            """{"reset_type":"full","scheduled_for":"1970-01-01T00:00:00Z"}""",
+            """{"reset_type":"banked","scheduled_for":"1970-01-02T00:00:00Z"}"""
+        })
+        {
+            var resetJson = """
+                {"data":{"scheduled_reset":SCHEDULED,"active_watch":{"reset_type":"full","expires_at":"1970-01-03T00:00:00Z"}}}
+                """.Replace("SCHEDULED", scheduledJson);
+            Check(ResetNotice.Parse(System.Text.Encoding.UTF8.GetBytes(resetJson), asOf).Single() == new ResetNotice(asOf.AddDays(2), true));
+        }
+        Check(ResetNotice.Parse("""
+            {"data":{"latest_reset":{"reset_type":"full"},"forecast":{"by":"2030-01-01T00:00:00Z"},
+                     "active_watch":{"reset_type":"banked","expires_at":"2030-01-01T00:00:00Z"}}}
+            """u8.ToArray(), asOf).Length == 0);
+        Check(ResetNotice.Parse("""{"data":{"active_watch":null}}"""u8.ToArray(), asOf).Length == 0);
         var folder = Directory.CreateTempSubdirectory("AIQuota-check-");
         var sessions = folder.CreateSubdirectory("sessions");
         var sessionFile = Path.Combine(sessions.FullName, "test.jsonl");
@@ -249,19 +355,19 @@ static class Checks
             var counter = new CodexTokens(folder.FullName);
             Pool shortPool = new("codex/primary/5h", "5h", 50, 38000, 300);
             Pool week = new("codex/secondary/7d", "7d", 90, 604800, 10080);
-            Check(Overlay.CodexReset([shortPool, week]) == shortPool.Reset);
-            Check(Overlay.CodexReset([shortPool, week with { Reset = 32000 }]) == 32000);
-            Check(Overlay.CodexReset([shortPool, week with { Remaining = 0 }]) == week.Reset);
-            Check(Overlay.CodexReset([shortPool, week with { Remaining = 0, Reset = null }]) == null);
-            Check(Overlay.CodexReset([shortPool with { FrozenSeconds = 18000 }, week]) == week.Reset);
-            Check(Overlay.CodexReset([]) == null);
-            ResetNotice global = new(DateTimeOffset.FromUnixTimeSeconds(30000), false, true);
-            Check(Overlay.CodexReset([shortPool, week], [global], 20000) == 30000);
-            Check(Overlay.CodexReset([shortPool, week], [global], 30000) == shortPool.Reset);
-            Check(Overlay.CodexReset([shortPool, week], [global with { Banked = true }], 20000) == shortPool.Reset);
-            Check(Overlay.CodexReset([shortPool, week with { Reset = 25000 }], [global], 20000) == 25000);
-            Check(Overlay.CodexReset([shortPool, week with { Remaining = 0 }], [global], 20000) == 30000);
-            Check(Overlay.CodexReset([], [global], 20000) == 30000);
+            Check(Overlay.NextReset(new CodexProvider().CountdownPools([shortPool, week])) == shortPool.Reset);
+            Check(Overlay.NextReset(new CodexProvider().CountdownPools([shortPool, week with { Reset = 32000 }])) == 32000);
+            Check(Overlay.NextReset(new CodexProvider().CountdownPools([shortPool, week with { Remaining = 0 }])) == week.Reset);
+            Check(Overlay.NextReset(new CodexProvider().CountdownPools([shortPool, week with { Remaining = 0, Reset = null }])) == null);
+            Check(Overlay.NextReset(new CodexProvider().CountdownPools([shortPool with { FrozenSeconds = 18000 }, week])) == week.Reset);
+            Check(Overlay.NextReset([]) == null);
+            ResetNotice global = new(DateTimeOffset.FromUnixTimeSeconds(30000), false);
+            Check(Overlay.NextReset(new CodexProvider().CountdownPools([shortPool, week]), [global], 20000) == 30000);
+            Check(Overlay.NextReset(new CodexProvider().CountdownPools([shortPool, week]), [global], 30000) == shortPool.Reset);
+            Check(Overlay.NextReset(new CodexProvider().CountdownPools([shortPool, week]), [global with { IsEstimated = true }], 20000) == shortPool.Reset);
+            Check(Overlay.NextReset(new CodexProvider().CountdownPools([shortPool, week with { Reset = 25000 }]), [global], 20000) == 25000);
+            Check(Overlay.NextReset(new CodexProvider().CountdownPools([shortPool, week with { Remaining = 0 }]), [global], 20000) == 30000);
+            Check(Overlay.NextReset([], [global], 20000) == 30000);
             Dictionary<string, long?> prior = new() { [shortPool.Id] = 20000 };
             File.WriteAllText(sessionFile, Usage(19999, 100) + new string('x', 130000) + "\n" +
                 Usage(20000, 125) + Usage(20001, 125) + Usage(20002, 150).TrimEnd());
@@ -412,6 +518,24 @@ static class Checks
             Log.Append(path, prefix + $"Automatic warm-up account=A started={logged.Time:O} model=first effort=low result=Sent · Quota window active");
             Log.Append(path, prefix + "Manual warm-up account=A started=bad model= effort= result=Cancelled");
             var legacyPath = Path.Combine(folder.FullName, "settings.json");
+            var upgradePath = Path.Combine(folder.FullName, "upgrade.db");
+            var flat = new LegacyWarmups(true, "first", "low", false, "gemini", "high", [logged]);
+            File.WriteAllBytes(legacyPath, JsonSerializer.SerializeToUtf8Bytes(flat, QuotaJson.Default.LegacyWarmups));
+            var upgraded = State.Load(upgradePath, legacyPath, path);
+            Check(upgraded.Warmups["codex"] == new WarmupPreferences(true, "first", "low"));
+            Check(upgraded.Warmups["agy"] == new WarmupPreferences(false, "gemini", "high"));
+            using (var store = new UsageStore(upgradePath))
+                Check(store.Warmups(AntigravityProvider.HistoryKey).Single() == logged);
+            State.Save(upgradePath, upgraded, "A", logged with { Result = "Codex" });
+            State.Save(upgradePath, upgraded, AntigravityProvider.HistoryKey, logged with { Result = "AGY" });
+            State.Load(upgradePath, legacyPath, path);
+            using (var store = new UsageStore(upgradePath))
+            {
+                Check(store.Warmups("A") is [{ Result: "Codex" }]);
+                Check(store.Warmups(AntigravityProvider.HistoryKey) is [{ Result: "AGY" }]);
+                Check(!System.Text.Encoding.UTF8.GetString(store.LoadSettingsData()!).Contains("AgyHistory"));
+            }
+            File.Delete(legacyPath + ".bak");
             var prefs = new Settings { Theme = "Dark", WarmupAccount = "A", WarmupUntil = 500, Language = Localization.Chinese };
             File.WriteAllBytes(legacyPath, JsonSerializer.SerializeToUtf8Bytes(prefs, QuotaJson.Default.Settings));
             var migrated = State.Load(cachePath, legacyPath, path);
@@ -420,8 +544,8 @@ static class Checks
             using (var store = new UsageStore(cachePath))
                 Check(store.Warmups("A") is [{ Automatic: true, Result: "Prompt: Reply only OK. Do not use tools. · Reply: OK" }, { Automatic: false, Result: "Completed" }]);
             migrated.Theme = "Light";
-            State.Save(cachePath, migrated, logged);
-            State.Save(cachePath, migrated, logged with { Result = "Cancelled" });
+            State.Save(cachePath, migrated, "A", logged);
+            State.Save(cachePath, migrated, "A", logged with { Result = "Cancelled" });
             var oldDatabase = Path.Combine(folder.FullName, "usage.db");
             File.Move(cachePath, oldDatabase);
             Check(UsageStore.ResolvePath(folder.FullName) == cachePath && !File.Exists(oldDatabase));
@@ -440,7 +564,7 @@ static class Checks
             {
                 Check(store.Warmups("A") is [{ Result: "Cancelled" }, { Result: "Completed" }]);
                 Check(store.Warmups("B").Length == 0);
-                Check(store.LoadSettings()?.Theme == "Light");
+                Check(!System.Text.Encoding.UTF8.GetString(store.LoadSettingsData()!).Contains("AgyHistory"));
             }
             using (var file = File.OpenWrite(path)) file.SetLength(Log.Limit - 4);
             Log.Append(path, "测");
@@ -451,6 +575,7 @@ static class Checks
         {
             File.Delete(path);
             File.Delete(sessionFile);
+            File.Delete(Path.Combine(folder.FullName, "upgrade.db"));
             File.Delete(Path.Combine(folder.FullName, "usage.db"));
             File.Delete(Path.Combine(folder.FullName, UsageStore.FileName));
             File.Delete(Path.Combine(folder.FullName, "settings.json"));
@@ -552,7 +677,7 @@ static class Checks
         State.UpgradeSettings(s);
         Check(s.Theme == "Dark" && s.Cycles["Codex/" + full[0].Id].Notified == 123);
         Check(!provider.ReserveWarmup(s, full, 1000));
-        s.CodexWarmup = true;
+        s.Warmups["codex"] = new(true);
         Check(!provider.ReserveWarmup(s, full, 1060));
         Check(!provider.ReserveWarmup(s, full, 990));
         Check(!provider.ReserveWarmup(s, [full[0] with { Remaining = 99.99m }], 1000));
@@ -560,7 +685,7 @@ static class Checks
         Check(!provider.ReserveWarmup(s, [full[0] with { WindowMinutes = null }], 1000));
         var weekly = full[1] with { Remaining = 100 };
         var active = full[0] with { Remaining = 42 };
-        var independent = new Settings { CodexWarmup = true, WarmupUntil = 19000 };
+        var independent = new Settings { Warmups = { ["codex"] = new(true) }, WarmupUntil = 19000 };
         independent.SelectAccount("A");
         Check(!provider.ReserveWarmup(independent, [active, weekly], 1006));
         Check(!provider.ReserveWarmup(independent, [active with { Remaining = 0 }, weekly], 1000));
@@ -590,9 +715,46 @@ static class Checks
         Check(!provider.ReserveWarmup(s, [full[0] with { Reset = 19300 }], 1300));
         Check(provider.ReserveWarmup(s, [full[0] with { Reset = 37000 }], 19000));
         var agy = AntigravityProvider.Parse(JsonElement.Parse("""
-            {"status":"SUCCESS","command":{"data":{"groups":[{"name":"g","buckets":[{"name":"A","id":"x","remaining_fraction":0.345,"reset_time":"2026-12-30T00:49:29Z"}]}]}}}
+            {"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"name":"A","id":"x","window":"weekly","remaining_fraction":0.345,"reset_time":"2026-12-30T00:49:29Z"}]}]}}}
             """));
-        Check(agy.Single().Remaining == 34.5m);
+        Check(agy.Single() is { Remaining: 34.5m, Id: "Gemini Models/x", Name: "Gemini · Weekly" });
+        Check(agy.Single().WindowMinutes == 10080);
+        var generation = AgyTokens.Parse([10, 2, 8, 100, 74, 9, 16, 144, 3, 24, 12, 40, 100, 72, 10]);
+        Check(generation is { Time: 100, Delta: { Input: 500, Output: 12, Reasoning: 10, Cached: 100, Total: 512 } });
+        Check(AgyTokens.Parse([10, 2, 8, 100, 74, 9, 16]) == null);
+        var agyWeek = new UsageHistory([generation!.Value, generation.Value with { Time = 604900 },
+            generation.Value with { Time = 1209700 }], [], agyWeeklyEnd: 1209700);
+        Check(agyWeek.WeeklyTokens(1209700) == new TokenWindow(512, 512, 604900));
+        Check(agyWeek.Rows(UsagePeriod.Week).Length == 2);
+        var agyModels = AntigravityProvider.ParseModels("gemini-4-hydrogen-low\tHydrogen\ngemini-helium-high\tHigh\ngemini-helium-low\tLow");
+        var preferred = AntigravityProvider.DefaultModel(agyModels);
+        Check(AntigravityProvider.ModelId(new(preferred.Id, preferred.PreferredEffort)) == "gemini-helium-low");
+        Check(AntigravityProvider.DefaultModel([agyModels[0]]) == agyModels[0]);
+        Check(AntigravityProvider.WarmupResult(JsonElement.Parse("""
+            {"status":"SUCCESS","response":"OK\n","usage":{"input_tokens":2003,"output_tokens":12,"thinking_tokens":10,"total_tokens":2015}}
+            """)) == "Warm-up complete · 2015 tokens · Input · 2003 · Output · 12 · Reasoning · 10");
+        Check(AntigravityProvider.WarmupResult(JsonElement.Parse("""{"status":"ERROR","response":"OK"}""")) == "Unconfirmed");
+        var agyProvider = new AntigravityProvider();
+        var agySettings = new Settings { WarmupUntil = 123, WeeklyWarmupUntil = 456 };
+        var agyReading = new Reading(agyProvider) { Refreshing = true };
+        agyReading.UpdatePools([new("gemini", "Gemini", 100, null)], DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        Check(agyProvider.Profile.Select(agyModels, null, null) == new WarmupOptions("gemini-helium", "low"));
+        Check(agyProvider.Reserve(agySettings, agyReading.Pools, 0, true) == null);
+        agyProvider.Profile.Write(agySettings, new(true));
+        Check(agyProvider.Reserve(agySettings, agyReading.Pools, 0, true) != null);
+        using (var stop = new CancellationTokenSource())
+        {
+            List<WarmupRun> saved = [];
+            await agyReading.WarmUpNow(agySettings, stop.Token, (_, run) =>
+            {
+                saved.Add(run);
+                stop.Cancel();
+                return true;
+            }, new("gemini-helium", "low"));
+            Check(saved is [{ Result: "Unconfirmed" }, { Result: "Cancelled" }] && saved[0].Time == saved[1].Time);
+            Check(agyReading.CanWarmUp && agyReading.WarmupHistory.Single() == saved[1]);
+            Check(agySettings.WarmupUntil == 123 && agySettings.WeeklyWarmupUntil == 456);
+        }
         var fake = new TestProvider();
         var reading = new Reading(fake);
         var manual = new Settings();
@@ -603,13 +765,12 @@ static class Checks
             {"model":"hidden","hidden":true,"supportedReasoningEfforts":[{"reasoningEffort":"high"}]}]}
             """));
         Check(models[^1].Id == "test-model" && models[^1].PreferredEffort == "low" && models[0].PreferredEffort == "medium");
-        Check(CodexProvider.AutomaticChoice(models, null, null) == new WarmupOptions("test-model", "low"));
-        Check(CodexProvider.AutomaticChoice(models, null, "medium") == new WarmupOptions("test-model", "medium"));
-        Check(CodexProvider.AutomaticChoice(models, "a-mini", "medium") == new WarmupOptions("a-mini", "medium"));
-        Check(CodexProvider.AutomaticChoice(models, "missing", null) == null);
-        Check(CodexProvider.AutomaticChoice(models, "a-mini", "low") == null);
-        manual.AutomaticModel = "automatic-model";
-        manual.AutomaticEffort = "low";
+        Check(provider.Profile.Select(models, null, null) == new WarmupOptions("test-model", "low"));
+        Check(provider.Profile.Select(models, null, "medium") == new WarmupOptions("test-model", "medium"));
+        Check(provider.Profile.Select(models, "a-mini", "medium") == new WarmupOptions("a-mini", "medium"));
+        Check(provider.Profile.Select(models, "missing", null) == null);
+        Check(provider.Profile.Select(models, "a-mini", "low") == null);
+        manual.Warmups["codex"] = new(false, "automatic-model", "low");
         var choice = new WarmupOptions(models[^1].Id, "medium");
         var stale = new Reading(provider);
         stale.UpdatePools([.. full], start);
@@ -619,7 +780,7 @@ static class Checks
         Check(!stale.CanWarmUp);
         var errors = new TestProvider { MissingModel = true };
         var attempts = new Reading(errors);
-        var retry = new Settings { CodexWarmup = true, AutomaticModel = choice.Model, AutomaticEffort = choice.Effort };
+        var retry = new Settings { Warmups = { ["codex"] = new(true, choice.Model, choice.Effort) } };
         attempts.UpdatePools([full[0] with { Reset = start + 25 }], start);
         Check(!await attempts.SendWarmup(errors, retry, (_, _) => true, default));
         Check(errors.Reservations == 0 && retry.WarmupUntil == 0 && errors.Calls == 0);
@@ -662,7 +823,7 @@ static class Checks
         Check(!await concurrent.SendWarmup(gated, preferences, (_, _) => true, default));
         Check(concurrent.CanWarmUp && gated.Reservations == 0 && concurrent.WarmupHistory.Length == 1);
         // The first quota check after a manual run may still report a fresh, full window.
-        preferences.CodexWarmup = true;
+        preferences.Warmups["codex"] = new(true);
         var afterManual = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 10;
         Pool[] stillFull = [full[0] with { Reset = afterManual + 18000 }];
         Check(CodexProvider.PendingWarmup(new(), stillFull, afterManual) != null);
@@ -681,14 +842,24 @@ static class Checks
         Check(isolated["ephemeral"]!.GetValue<bool>() && isolated["isolatedDynamicTools"]!.GetValue<bool>() &&
             isolated["environments"]!.AsArray().Count == 0 && isolated["dynamicTools"]!.AsArray().Count == 0 &&
             isolated["developerInstructions"]!.GetValue<string>() == "" && isolated["baseInstructions"]!.GetValue<string>() == "");
-        Check(CodexProvider.AutomaticChoice([new("gpt-6-luna", ["high", "low", "minimal"]), new("other", ["high"])], null, null)
+        Check(provider.Profile.Select([new("gpt-6-luna", ["high", "low", "minimal"]), new("other", ["high"])], null, null)
             == new WarmupOptions("gpt-6-luna", "minimal"));
         using var events = new StringReader("""
             {"method":"item/completed","params":{"threadId":"t","turnId":"1","item":{"type":"agentMessage","text":"OK"}}}
             {"method":"item/completed","params":{"threadId":"t","turnId":"2","item":{"type":"agentMessage","text":"wrong"}}}
             {"method":"turn/completed","params":{"threadId":"t","turn":{"id":"1","status":"completed"}}}
             """);
-        Check(await CodexProvider.ReadWarmup(events, "t", "1", default) == "OK");
+        Check(await CodexProvider.ReadWarmup(events, "t", "1", default) == new WarmupReply("OK"));
+        using var metered = new StringReader("""
+            {"method":"thread/tokenUsage/updated","params":{"threadId":"t","turnId":"1","tokenUsage":{"last":{"totalTokens":20}}}}
+            {"method":"thread/tokenUsage/updated","params":{"threadId":"t","turnId":"1","tokenUsage":{"total":{"totalTokens":42,"inputTokens":38,"cachedInputTokens":10,"outputTokens":4,"reasoningOutputTokens":2},"last":{"totalTokens":22}}}}
+            {"method":"thread/tokenUsage/updated","params":{"threadId":"t","turnId":"2","tokenUsage":{"total":{"totalTokens":99}}}}
+            {"method":"item/completed","params":{"threadId":"t","turnId":"1","item":{"type":"agentMessage","text":"private"}}}
+            {"method":"turn/completed","params":{"threadId":"t","turn":{"id":"1","status":"completed"}}}
+            """);
+        var measured = await CodexProvider.ReadWarmup(metered, "t", "1", default);
+        Check(WarmupLog.Exchange(measured.Text, true, measured.Usage) ==
+            "42 tokens · Input · 38 · Cached · 10 · Output · 4 · Reasoning · 2 · Prompt: Reply OK · Reply: (not stored)");
         using var failedTurn = new StringReader("""
             {"method":"item/completed","params":{"threadId":"t","turnId":"1","item":{"type":"agentMessage","text":"OK"}}}
             {"method":"turn/completed","params":{"threadId":"t","turn":{"id":"1","status":"failed"}}}
@@ -696,10 +867,10 @@ static class Checks
         try { await CodexProvider.ReadWarmup(failedTurn, "t", "1", default); Check(false); }
         catch (InvalidDataException) { }
         await reading.WarmUpNow(manual, default, (state, _) => state.WarmupUntil > start, choice);
-        Check(fake.Calls == 1 && !manual.CodexWarmup && reading.WarmupHistory.Single().Options == choice && reading.Due >= start + 10);
+        Check(fake.Calls == 1 && !manual.Warmups["codex"].Enabled && reading.WarmupHistory.Single().Options == choice && reading.Due >= start + 10);
         await reading.WarmUpNow(manual, default, (_, _) => true, choice);
         Check(fake.Calls == 2 && reading.Status == " · Unconfirmed");
-        manual.CodexWarmup = true;
+        manual.Warmups["codex"] = manual.Warmups["codex"] with { Enabled = true };
         Check(await reading.SendWarmup(fake, manual, (_, _) => true, default));
         var restored = JsonSerializer.Deserialize(JsonSerializer.Serialize(manual, QuotaJson.Default.Settings), QuotaJson.Default.Settings)!;
         Check(new Settings().Language == Localization.English);
@@ -709,7 +880,7 @@ static class Checks
         localized.Language = "unsupported";
         State.UpgradeSettings(localized);
         Check(localized.Language == Localization.English);
-        Check(restored.AutomaticModel == "automatic-model" && restored.AutomaticEffort == "low");
+        Check(restored.Warmups["codex"] == new WarmupPreferences(true, "automatic-model", "low"));
         Check(reading.WarmupHistory is [
             { Automatic: true, Result: "Prompt: Reply OK · Reply: OK", Options: { Model: "automatic-model", Effort: "low" } },
             { Automatic: false, Result: "Unconfirmed", Options.Effort: "medium" },
@@ -722,6 +893,16 @@ static class Checks
             reading.WarmupHistory[0].Result == "Skipped · Save failed" &&
             reading.WarmupHistory[^1].Result == (WarmupLog.Limit - 2).ToString());
         Console.WriteLine("Offline checks passed");
+        if (Environment.GetCommandLineArgs().Contains("--agy-local"))
+        {
+            var source = new AgyTokens();
+            var end = (await new AntigravityProvider().ReadAsync(default)).Single(p => p.WindowMinutes == 10080).Reset!.Value;
+            var totals = source.History(end, default).WeeklyTokens(end);
+            var reread = source.History(end, default);
+            Check(reread.WeeklyTokens(end) == totals);
+            Console.WriteLine($"AGY local week: {reread.Rows(UsagePeriod.Week).FirstOrDefault()?.Tokens}");
+            Check(reread.Rows(UsagePeriod.Day).Sum(r => r.Tokens.Total) == reread.Rows(UsagePeriod.Month).Sum(r => r.Tokens.Total));
+        }
         if (!live) return;
         var historySource = new CodexTokens();
         var localHistory = historySource.History(default);
@@ -734,7 +915,7 @@ static class Checks
             var rows = localHistory.Rows(period);
             Console.WriteLine($"{period} rows={rows.Length} early={rows.Count(r => r.Early)} latest={rows.FirstOrDefault()}");
         }
-        Console.WriteLine(CodexProvider.AutomaticChoice(await CodexProvider.Models(default), null, null));
+        Console.WriteLine(new CodexProvider().Profile.Select(await CodexProvider.Models(default), null, null));
         foreach (var p in new IQuotaProvider[] { new CodexProvider(), new AntigravityProvider() })
         {
             var pools = await p.ReadAsync(default);

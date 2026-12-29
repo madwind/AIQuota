@@ -15,12 +15,26 @@ readonly record struct TokenCounts(long Total, long Input, long Cached, long Out
 
 readonly record struct UsageEvent(long Time, long Ticks, long Counter, TokenCounts Delta);
 enum UsagePeriod { FiveHours, Week, Day, Month }
+
+sealed record UsageSource(string Name, bool CanRebuild, bool HasFiveHours, bool TracksQuota, string CycleNote,
+    Func<CancellationToken, bool, bool, Task<UsageHistory>> Load);
+
 record UsageRow(DateTime Start, DateTime? End, TokenCounts Tokens, decimal? Used = null, bool Early = false,
     bool Tracked = false, bool Closed = false);
 
 // Events and snapshots are ordered by UTC time. Only calendar summaries use local dates.
-sealed class UsageHistory(UsageEvent[] events, LocalSnapshot[] snapshots, TrackedWindow[]? tracked = null)
+sealed class UsageHistory(UsageEvent[] events, LocalSnapshot[] snapshots, TrackedWindow[]? tracked = null, long? agyWeeklyEnd = null)
 {
+    const long Week = 7 * 86400;
+
+    public TokenWindow WeeklyTokens(long end)
+    {
+        var cursor = 0;
+        var prior = CountTokens(ref cursor, end - 2 * Week, end - Week);
+        var current = CountTokens(ref cursor, end - Week, end);
+        return new(current.Total, prior.Total > 0 ? prior.Total : null, end - Week);
+    }
+
     static DateTime LocalTime(long seconds) => DateTimeOffset.FromUnixTimeSeconds(seconds).LocalDateTime;
 
     UsageRow[] CalendarRows(UsagePeriod period)
@@ -39,6 +53,11 @@ sealed class UsageHistory(UsageEvent[] events, LocalSnapshot[] snapshots, Tracke
     public UsageRow[] Rows(UsagePeriod period)
     {
         if (period is UsagePeriod.Day or UsagePeriod.Month) return CalendarRows(period);
+        if (period == UsagePeriod.Week && agyWeeklyEnd is long reset)
+            return events.Where(e => e.Time < reset).GroupBy(e => reset - (reset - 1 - e.Time) / Week * Week)
+                .OrderByDescending(g => g.Key)
+                .Select(g => new UsageRow(LocalTime(g.Key - Week), LocalTime(g.Key),
+                    g.Aggregate(default(TokenCounts), (sum, e) => sum + e.Delta))).ToArray();
         var minutes = period == UsagePeriod.FiveHours ? 300 : 10080;
         var length = minutes * 60L;
         var recorded = (tracked ?? []).Where(w => w.Minutes == minutes).ToArray();

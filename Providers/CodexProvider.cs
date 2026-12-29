@@ -6,20 +6,21 @@ using System.Text;
 
 namespace AIQuota;
 
-record WarmupOptions(string Model, string Effort);
-record WarmupModel(string Id, string[] Efforts)
-{
-    static readonly string[] EffortOrder = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
-    public string PreferredEffort => EffortOrder.FirstOrDefault(Efforts.Contains) ?? Efforts[0];
-    public override string ToString() => Id;
-}
-
 sealed class CodexProvider : IQuotaProvider, IWarmupProvider
 {
     public string? AccountKey { get; private set; }
     internal static Pool? Primary(Pool[] pools) => pools.FirstOrDefault(p =>
         p.Id == "codex/primary" || p.Id.StartsWith("codex/primary/", StringComparison.Ordinal));
     public string Name => "Codex";
+    public Pool[] CountdownPools(Pool[] pools)
+    {
+        var windows = pools.Where(p => p.Id.StartsWith("codex/", StringComparison.Ordinal) &&
+            p.WindowMinutes is 300 or 10080).ToArray();
+        // A short reset alone cannot restore an exhausted weekly quota.
+        var blocked = windows.FirstOrDefault(p => p.WindowMinutes == 10080 && p.Remaining <= 0);
+        return blocked == null ? windows : [blocked];
+    }
+
     internal static bool Exhausted(Pool[] pools) => pools.Any(p => p.Remaining <= 0 &&
         (p.Id is "codex/primary" or "codex/secondary" ||
          p.Id.StartsWith("codex/primary/", StringComparison.Ordinal) ||
@@ -46,13 +47,45 @@ sealed class CodexProvider : IQuotaProvider, IWarmupProvider
 
     public bool ReserveWarmup(Settings settings, Pool[] pools, long now)
     {
-        if (!settings.CodexWarmup || PendingWarmup(settings, pools, now) is not { } pending) return false;
+        if (!Profile.Read(settings).Enabled || PendingWarmup(settings, pools, now) is not { } pending) return false;
         if (pending.Until > 0) settings.WarmupUntil = pending.Until;
         if (pending.WeeklyUntil > 0) settings.WeeklyWarmupUntil = pending.WeeklyUntil;
         return true;
     }
 
-    public const string WarmupMessage = "Reply OK";
+    public WarmupReservation? Reserve(Settings settings, Pool[] pools, long observedAt, bool automatic)
+    {
+        if (!automatic) return ReserveManual(settings, pools);
+        var previous = (settings.WarmupUntil, settings.WeeklyWarmupUntil);
+        // Model lookup latency must not shift the start of the window.
+        if (!ReserveWarmup(settings, pools, observedAt)) return null;
+        void Restore() => (settings.WarmupUntil, settings.WeeklyWarmupUntil) = previous;
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        if ((settings.WarmupUntil != previous.WarmupUntil && settings.WarmupUntil > now) ||
+            (settings.WeeklyWarmupUntil != previous.WeeklyWarmupUntil && settings.WeeklyWarmupUntil > now))
+            return new(Restore);
+        Restore();
+        return null;
+    }
+
+    internal static WarmupReservation ReserveManual(Settings settings, Pool[] pools)
+    {
+        var previous = (settings.WarmupUntil, settings.WeeklyWarmupUntil);
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var reset = Primary(pools)?.Reset;
+        if (reset <= now) reset = null;
+        settings.WarmupUntil = Math.Max(previous.WarmupUntil, reset ?? now + 60);
+        if (Weekly(pools)?.Reset is long weekly && weekly > now)
+            settings.WeeklyWarmupUntil = Math.Max(previous.WeeklyWarmupUntil, weekly);
+        void Extend() => settings.WarmupUntil = Math.Max(settings.WarmupUntil, DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 60);
+        return new(() => (settings.WarmupUntil, settings.WeeklyWarmupUntil) = previous, reset == null ? Extend : null);
+    }
+
+    public const string WarmupKey = "codex";
+    public WarmupProfile Profile { get; } = new(
+        WarmupKey, "Codex Warm-Up", "Automatic (lightweight)", "Could not load models. Check the Codex CLI and sign-in.",
+        "Warm-up unavailable while a Codex quota is empty.",
+        Models, Lightweight);
 
     // model/list has no price field. Prefer known lightweight families, then the CLI list tail.
     internal static WarmupModel Lightweight(WarmupModel[] models) =>
@@ -61,17 +94,7 @@ sealed class CodexProvider : IQuotaProvider, IWarmupProvider
         models.FirstOrDefault(m => m.Id.EndsWith("-mini", StringComparison.Ordinal) && m.PreferredEffort is "none" or "minimal" or "low") ??
         models[^1];
 
-    public static WarmupOptions? AutomaticChoice(WarmupModel[] models, string? model, string? effort)
-    {
-        var selected = model == null ? Lightweight(models) : models.FirstOrDefault(m => m.Id == model);
-        if (selected == null || (effort != null && !selected.Efforts.Contains(effort))) return null;
-        return new(selected.Id, effort ?? selected.PreferredEffort);
-    }
-
-    public async Task<WarmupOptions> AutomaticOptions(string? model, string? effort, CancellationToken token) =>
-        AutomaticChoice(await Models(token), model, effort) ?? throw new WarmupSelectionUnavailableException();
-
-    public Task<string> WarmupAsync(CancellationToken token, WarmupOptions options) =>
+    public Task<WarmupReply> WarmupAsync(CancellationToken token, WarmupOptions options) =>
         Cli.Execute("codex", Server, (p, ct) => SendIsolated(p, options, ct), token);
 
     static bool IsToken(string value) => value.Length > 0 && char.IsAsciiLetterOrDigit(value[0]) &&
@@ -89,7 +112,7 @@ sealed class CodexProvider : IQuotaProvider, IWarmupProvider
         ["dynamicTools"] = new JsonArray(), ["environments"] = new JsonArray()
     };
 
-    static async Task<string> SendIsolated(Process p, WarmupOptions options, CancellationToken ct)
+    static async Task<WarmupReply> SendIsolated(Process p, WarmupOptions options, CancellationToken ct)
     {
         string thread;
         try
@@ -107,7 +130,7 @@ sealed class CodexProvider : IQuotaProvider, IWarmupProvider
         var turn = new JsonObject
         {
             ["threadId"] = thread, ["effort"] = options.Effort,
-            ["input"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = WarmupMessage, ["text_elements"] = new JsonArray() })
+            ["input"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = IWarmupProvider.Message, ["text_elements"] = new JsonArray() })
         };
         await p.StandardInput.WriteLineAsync(new JsonObject
         {
@@ -117,9 +140,10 @@ sealed class CodexProvider : IQuotaProvider, IWarmupProvider
         return await ReadWarmup(p.StandardOutput, thread, turnId ?? throw new InvalidDataException(), ct);
     }
 
-    internal static async Task<string> ReadWarmup(TextReader output, string thread, string turnId, CancellationToken ct)
+    internal static async Task<WarmupReply> ReadWarmup(TextReader output, string thread, string turnId, CancellationToken ct)
     {
         string? reply = null;
+        string? tokens = null;
         while (await output.ReadLineAsync(ct) is { } line)
         {
             using var doc = JsonDocument.Parse(line);
@@ -132,7 +156,7 @@ sealed class CodexProvider : IQuotaProvider, IWarmupProvider
                 if (turn.GetProperty("id").GetString() != turnId) continue;
                 if (!turn.GetProperty("status").ValueEquals("completed") || string.IsNullOrWhiteSpace(reply))
                     throw new InvalidDataException();
-                return reply.Trim();
+                return new(reply.Trim(), tokens);
             }
             if (!data.TryGetProperty("turnId", out var current) || current.GetString() != turnId) continue;
             if (method.ValueEquals("item/completed"))
@@ -141,9 +165,14 @@ sealed class CodexProvider : IQuotaProvider, IWarmupProvider
                 if (item.GetProperty("type").ValueEquals("agentMessage")) reply = item.GetProperty("text").GetString();
             }
             else if (method.ValueEquals("thread/tokenUsage/updated") && data.TryGetProperty("tokenUsage", out var usage)
-                && usage.TryGetProperty("last", out var last) && last.TryGetProperty("totalTokens", out var total)
-                && total.ValueKind == JsonValueKind.Number)
-                Log.Warmup($"Isolated warm-up tokens={total}");
+                && usage.ValueKind == JsonValueKind.Object)
+            {
+                // The ephemeral thread contains only this warm-up, possibly with multiple calls.
+                string? Counts(string scope) => usage.TryGetProperty(scope, out var counts)
+                    ? WarmupLog.Usage(counts, "totalTokens", "inputTokens", "cachedInputTokens",
+                        "outputTokens", "reasoningOutputTokens") : null;
+                tokens = Counts("total") ?? Counts("last") ?? tokens;
+            }
         }
         throw new EndOfStreamException();
     }

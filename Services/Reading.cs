@@ -1,6 +1,6 @@
 namespace AIQuota;
 
-sealed class Reading(IQuotaProvider provider)
+sealed class Reading(IQuotaProvider provider, string? historyKey = null)
 {
     public IQuotaProvider Provider { get; } = provider;
     public Log.Category LogCategory => Provider is CodexProvider ? Log.Category.Codex : Log.Category.System;
@@ -8,16 +8,19 @@ sealed class Reading(IQuotaProvider provider)
     readonly CodexTokens tokens = new();
     public string SessionHome => tokens.Home;
     Pool[]? localPools;
+    public ResetNotice[] ResetNotices { get; set; } = [];
     public Pool[] DisplayPools => localPools ?? Pools;
     public Dictionary<string, TokenWindow> TokenWindows { get; private set; } = [];
     long observedAt;
     public bool IsStale { get; private set; }
-    public bool WarmupBlocked => Provider is CodexProvider && CodexProvider.Exhausted(Pools);
-    string? account;
+    public bool WarmupBlocked => Provider is AntigravityProvider ? Pools.Any(p => p.Remaining <= 0) :
+        Provider is CodexProvider && CodexProvider.Exhausted(Pools);
+    string? account = historyKey;
     public bool AccountKnown => Provider is not CodexProvider || account != null;
-    public bool QuotaUnavailable => Provider is CodexProvider && (IsStale || account == null ||
-        CodexProvider.Primary(Pools) == null || DateTimeOffset.UtcNow.ToUnixTimeSeconds() - observedAt > 90);
-    internal WarmupRun[] WarmupHistory { get; private set; } = [];
+    public bool QuotaUnavailable => Provider is CodexProvider or AntigravityProvider &&
+        (IsStale || !AccountKnown || DateTimeOffset.UtcNow.ToUnixTimeSeconds() - observedAt > 90 ||
+         (Provider is CodexProvider ? CodexProvider.Primary(Pools) == null : Pools.Length == 0));
+    internal WarmupRun[] WarmupHistory { get; private set; } = historyKey == null ? [] : State.Warmups(historyKey);
     internal void UseAccount(Settings settings, string? key, WarmupRun[]? history = null)
     {
         if (key != account)
@@ -30,7 +33,7 @@ sealed class Reading(IQuotaProvider provider)
         account = key;
         if (key != null) settings.SelectAccount(key);
     }
-    public bool SuggestWarmup(Settings settings) => !settings.CodexWarmup && NeedsWarmup(settings);
+    public bool SuggestWarmup(Settings settings) => NeedsWarmup(settings) && !((IWarmupProvider)Provider).Profile.Read(settings).Enabled;
     public bool NeedsWarmup(Settings settings) => Provider is CodexProvider && !QuotaUnavailable && !Warming &&
         CodexProvider.PendingWarmup(settings, Pools, observedAt) != null;
 
@@ -105,6 +108,28 @@ sealed class Reading(IQuotaProvider provider)
         return true;
     }
 
+    public UsageSource CreateUsageSource()
+    {
+        if (Provider is AntigravityProvider agy)
+            return new(Provider.DisplayName, CanRebuild: false, HasFiveHours: false, TracksQuota: false,
+                "Weeks are estimated from the latest Antigravity reset.",
+                (token, _, _) =>
+                {
+                    var end = Pools.FirstOrDefault(p => p.WindowMinutes == 10080)?.Reset;
+                    return Task.Run(() => agy.Tokens.History(end, token), token);
+                });
+
+        if (Provider is not CodexProvider) throw new NotSupportedException(Provider.Name);
+        var source = new CodexTokens();
+        return new(Provider.DisplayName, CanRebuild: true, HasFiveHours: true, TracksQuota: true,
+            "Quota is the last observed value. Tracked windows use the current account. Early reset times are approximate.",
+            (token, import, rebuild) =>
+            {
+                var key = account;
+                return Task.Run(() => source.History(token, key, import, rebuild), token);
+            });
+    }
+
     internal async Task<bool> ReadTokens(Settings settings, CancellationToken token, string[]? changed = null)
     {
         var pools = Pools;
@@ -135,6 +160,7 @@ sealed class Reading(IQuotaProvider provider)
 
     public string Status { get; private set; } = " · Loading";
     public Task? Running;
+    public Task ManualWarmup { get; private set; } = Task.CompletedTask;
     public bool Busy => Refreshing || Warming;
     int warming;
     public bool Warming => Volatile.Read(ref warming) != 0;
@@ -144,6 +170,14 @@ sealed class Reading(IQuotaProvider provider)
     public long Due;
     public event Action? WarmupChanged;
     public string? WarmupProgress { get; private set; }
+
+    bool SaveRun(Settings settings, WarmupRun run) => State.Save(settings, account, run);
+
+    public void StartManualWarmup(Settings settings, CancellationToken token, WarmupOptions options)
+    {
+        if (CanWarmUp)
+            ManualWarmup = WarmUpNow(settings, token, SaveRun, options);
+    }
 
     public async Task WarmUpNow(Settings settings, CancellationToken token, Func<Settings, WarmupRun, bool> save, WarmupOptions options)
     {
@@ -156,7 +190,7 @@ sealed class Reading(IQuotaProvider provider)
     {
         // Both entry points must acquire the slot before changing the reservation or history.
         if (!CanWarmUp || token.IsCancellationRequested) return false;
-        if (options == null && (!settings.CodexWarmup || warmup is CodexProvider && !NeedsWarmup(settings))) return false;
+        if (options == null && (!warmup.Profile.Read(settings).Enabled || warmup is CodexProvider && !NeedsWarmup(settings))) return false;
         if (Interlocked.CompareExchange(ref warming, 1, 0) != 0) return false;
         try
         {
@@ -165,7 +199,7 @@ sealed class Reading(IQuotaProvider provider)
                 manualRuns++;
                 Status = "";
             }
-            return await RunWarmup(warmup, settings, save, token, options);
+            return await ExecuteWarmup(warmup, settings, save, token, options);
         }
         finally
         {
@@ -175,25 +209,18 @@ sealed class Reading(IQuotaProvider provider)
         }
     }
 
-    async Task<bool> RunWarmup(IWarmupProvider warmup, Settings settings, Func<Settings, WarmupRun, bool> save,
+    async Task<bool> ExecuteWarmup(IWarmupProvider warmup, Settings settings, Func<Settings, WarmupRun, bool> save,
         CancellationToken token, WarmupOptions? options)
     {
         using var scope = new Log.Scope(Log.Category.Warmup);
         var automatic = options == null;
         var mode = automatic ? "Automatic" : "Manual";
         var time = DateTimeOffset.UtcNow;
-        var previousUntil = settings.WarmupUntil;
-        var previousWeekly = settings.WeeklyWarmupUntil;
-        void RestoreReservation()
-        {
-            settings.WarmupUntil = previousUntil;
-            settings.WeeklyWarmupUntil = previousWeekly;
-        }
+        WarmupReservation? reservation = null;
         var previous = Status;
         var dispatched = false;
         var originalHistory = WarmupHistory;
         var earlier = originalHistory.Take(WarmupLog.Limit - 1).ToArray();
-        long? reset = null;
         WarmupRun Record(string result, string? logged = null)
         {
             var run = new WarmupRun(time, options, result, automatic);
@@ -210,11 +237,10 @@ sealed class Reading(IQuotaProvider provider)
         }
         void Finish(string result, string? logged = null)
         {
-            if (!dispatched) RestoreReservation();
+            if (!dispatched) reservation?.Rollback?.Invoke();
             else
             {
-                if (!automatic && reset == null)
-                    settings.WarmupUntil = Math.Max(settings.WarmupUntil, DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 60);
+                reservation?.Confirm?.Invoke();
                 Due = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 10;
             }
             var run = Record(result, logged);
@@ -226,8 +252,8 @@ sealed class Reading(IQuotaProvider provider)
         {
             if (options == null)
             {
-                var model = settings.AutomaticModel;
-                var effort = model == null ? null : settings.AutomaticEffort;
+                var (_, model, effort) = warmup.Profile.Read(settings);
+                if (model == null) effort = null;
                 Progress("Loading models…");
                 options = await Task.Run(() => warmup.AutomaticOptions(model, effort, token), token);
             }
@@ -246,33 +272,17 @@ sealed class Reading(IQuotaProvider provider)
                 CodexProvider.ValidateOptions(options);
             }
             token.ThrowIfCancellationRequested();
-            var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            if (automatic)
+            reservation = warmup.Reserve(settings, Pools, observedAt, automatic);
+            if (reservation == null)
             {
-                // Use the quota snapshot time so model lookup latency cannot shift the window.
-                if (!warmup.ReserveWarmup(settings, Pools, observedAt) ||
-                    (warmup is CodexProvider &&
-                     (settings.WarmupUntil == previousUntil || settings.WarmupUntil <= now) &&
-                     (settings.WeeklyWarmupUntil == previousWeekly || settings.WeeklyWarmupUntil <= now)))
-                {
-                    RestoreReservation();
-                    Status = previous;
-                    WarmupHistory = originalHistory;
-                    return false;
-                }
-            }
-            else
-            {
-                reset = CodexProvider.Primary(Pools)?.Reset;
-                if (reset <= now) reset = null;
-                settings.WarmupUntil = Math.Max(previousUntil, reset ?? now + 60);
-                if (CodexProvider.Weekly(Pools)?.Reset is long weekly && weekly > now)
-                    settings.WeeklyWarmupUntil = Math.Max(previousWeekly, weekly);
+                Status = previous;
+                WarmupHistory = originalHistory;
+                return false;
             }
             // Keep a recovery entry on disk if the process exits before a reply arrives.
             if (!save(settings, new(time, options, "Unconfirmed", automatic)))
             {
-                RestoreReservation();
+                reservation.Rollback?.Invoke();
                 Record("Skipped · Save failed");
                 Status = " · Save failed, warm-up skipped";
                 return false;
@@ -286,7 +296,9 @@ sealed class Reading(IQuotaProvider provider)
                 dispatched = true;
                 return warmup.WarmupAsync(token, options);
             }, token);
-            Finish(WarmupLog.Exchange(reply), WarmupLog.Exchange(reply, forLog: true));
+            if (reply.Summary is { } summary) Finish(summary);
+            else Finish(WarmupLog.Exchange(reply.Text, usage: reply.Usage),
+                WarmupLog.Exchange(reply.Text, forLog: true, usage: reply.Usage));
             return true;
         }
         catch (Exception ex)
@@ -314,6 +326,20 @@ sealed class Reading(IQuotaProvider provider)
             try
             {
                 pools = await Task.Run(() => Provider.ReadAsync(token), token);
+                if (Provider is AntigravityProvider agy)
+                {
+                    TokenWindows = [];
+                    var weekly = pools.Where(p => p.WindowMinutes == 10080).ToArray();
+                    if (weekly.Length == 1 && weekly[0].Reset is long end && end > started && end <= started + 604805)
+                    {
+                        try
+                        {
+                            var usage = await Task.Run(() => agy.Tokens.History(end, token).WeeklyTokens(end), token);
+                            TokenWindows[weekly[0].Id] = usage;
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException) { Log.Error("AGY local usage", ex); }
+                    }
+                }
                 if (Provider is CodexProvider { AccountKey: string key } && key != account)
                     history = await Task.Run(() => State.Warmups(key), token);
             }
@@ -350,14 +376,16 @@ sealed class Reading(IQuotaProvider provider)
                 try { await ReadTokens(settings, token); }
                 finally { Refreshing = false; }
             }
-            if (!State.Save(settings)) Status = " · Save failed";
+            var saved = State.Save(settings);
+            if (!saved) Status = " · Save failed";
             else if (changed.Count > 0)
             {
-                try { WindowsPlatform.Notify(settings, Provider.Name, changed); }
+                try { WindowsPlatform.Notify(settings, Provider.DisplayName, changed); }
                 catch (Exception ex) { Log.Error($"{Provider.Name} notification", ex); Status = " · Notification failed"; }
             }
-            if (!manualStarted && Provider is IWarmupProvider warmup)
-                await SendWarmup(warmup, settings, State.Save, token);
+            if (!manualStarted && Provider is IWarmupProvider warmup &&
+                (Provider is CodexProvider || saved && changed.Count > 0))
+                await SendWarmup(warmup, settings, SaveRun, token);
         }
         catch (Exception ex)
         {

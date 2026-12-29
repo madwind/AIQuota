@@ -2,9 +2,42 @@ namespace AIQuota;
 
 sealed class WarmupSelectionUnavailableException : Exception { }
 
+record WarmupOptions(string Model, string Effort);
+record WarmupModel(string Id, string[] Efforts)
+{
+    static readonly string[] EffortOrder = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+    public string PreferredEffort => EffortOrder.FirstOrDefault(Efforts.Contains) ?? Efforts[0];
+    public override string ToString() => Id;
+}
+
+readonly record struct WarmupReply(string Text, string? Usage = null, string? Summary = null);
+
+readonly record struct WarmupPreferences(bool Enabled, string? Model = null, string? Effort = null);
+
+sealed record WarmupProfile(
+    string Key, string Title, string AutomaticLabel, string LoadError, string ExhaustedMessage,
+    Func<CancellationToken, Task<WarmupModel[]>> Models, Func<WarmupModel[], WarmupModel> DefaultModel)
+{
+    public WarmupPreferences Read(Settings settings) => settings.Warmups.GetValueOrDefault(Key);
+    public void Write(Settings settings, WarmupPreferences preferences) => settings.Warmups[Key] = preferences;
+
+    public WarmupOptions? Select(WarmupModel[] models, string? model, string? effort)
+    {
+        var selected = model == null ? DefaultModel(models) : models.FirstOrDefault(m => m.Id == model);
+        if (selected == null || effort != null && !selected.Efforts.Contains(effort)) return null;
+        return new(selected.Id, effort ?? selected.PreferredEffort);
+    }
+}
+
+// A null reservation skips the request. Providers without deadlines need no callbacks.
+sealed record WarmupReservation(Action? Rollback = null, Action? Confirm = null);
+
 interface IWarmupProvider
 {
-    bool ReserveWarmup(Settings settings, Pool[] pools, long now);
-    Task<WarmupOptions> AutomaticOptions(string? model, string? effort, CancellationToken token);
-    Task<string> WarmupAsync(CancellationToken token, WarmupOptions options);
+    const string Message = "Reply OK";
+    WarmupProfile Profile { get; }
+    WarmupReservation? Reserve(Settings settings, Pool[] pools, long observedAt, bool automatic);
+    async Task<WarmupOptions> AutomaticOptions(string? model, string? effort, CancellationToken token) =>
+        Profile.Select(await Profile.Models(token), model, effort) ?? throw new WarmupSelectionUnavailableException();
+    Task<WarmupReply> WarmupAsync(CancellationToken token, WarmupOptions options);
 }

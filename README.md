@@ -4,7 +4,7 @@
 
 AIQuota shows remaining Codex and Google Antigravity quotas, local reset times and countdowns in a floating panel on Windows x64. It keeps checking while the panel is hidden.
 
-At startup and hourly, AIQuota fetches [Codex reset announcements](https://raw.githubusercontent.com/vertopolkaLF/codex-minibar/main/data/codex-resets.json) from GitHub. The panel shows global resets and reset credits in local time. Hover over an announcement for timing details. The header counts down to the earliest upcoming global, 5-hour or 7-day reset. When the weekly quota is exhausted, only global and weekly resets count. Reset credits do not affect the countdown. Announcements disappear after 24 hours.
+At startup and hourly, AIQuota checks the [GPT Resets status API](https://gpt-resets.com/api/v1/status). Data from [GPT Resets](https://gpt-resets.com/) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)). The panel shows all active global reset notices on separate lines. A scheduled time can be a deadline. When a watch is active, the panel shows the local watch expiry followed by “(unconfirmed)”. Only scheduled times enter the header countdown alongside personal quota windows. Notices disappear at expiry. Failed requests preserve an unexpired notice. Forecasts and reset credits are excluded.
 
 ## Get started
 
@@ -21,7 +21,7 @@ At startup and hourly, AIQuota fetches [Codex reset announcements](https://raw.g
 
 ### Local Codex tokens
 
-Click a **Local tokens** value to open its period or choose **Usage history…** from the tray menu. Switch between 5-hour windows, 7-day windows, days and months. The chart covers up to 12 recent periods. Scroll through the table for older records. F5 refreshes the data and Esc closes the window.
+Click a **Local tokens** value to open its period or choose **Codex Usage history…** from the tray menu. Switch between 5-hour windows, 7-day windows, days and months. The chart covers up to 12 recent periods. Scroll through the table for older records. F5 refreshes the data and Esc closes the window.
 
 AIQuota imports existing session statistics into `AIQuota.db` on first launch. Later launches check file metadata and read changes. Opening usage history queries the database. Imported statistics survive deletion of the original sessions.
 
@@ -32,6 +32,16 @@ AIQuota tracks 5-hour and weekly windows separately for each account using CLI r
 Each active Codex window shows local token usage. Hover over **Local tokens** for the exact count, start time and, when available, usage for the last confirmed reset. AIQuota subtracts the window duration from the reset time and sums changes in each session's cumulative counter by event time.
 
 The counter reads `sessions` and `archived_sessions` under `CODEX_HOME` (default `~/.codex`) without uploading logs or saving conversations. Counts combine all accounts and exclude other devices, ephemeral sessions and files deleted before import. Windows can overlap. Avoid adding the counts together or converting them directly to quota percentages.
+
+## Warm up Antigravity
+
+Click **Local tokens** to see weekly, daily and monthly Antigravity totals. AIQuota reads only step metadata from local `~/.gemini/antigravity-cli/conversations/*.db` files and estimates weeks from the latest weekly reset. Counts span local accounts and include cache reads in input and reasoning in output. Deleted sessions and unrecognized CLI storage formats can leave gaps.
+
+Choose **Warm Up** beside Antigravity or **Antigravity Warm-Up…** in the tray to open its own window. Select a model and reasoning effort, then click **Warm Up Now** to send one request. Each request consumes quota. Both providers use the same storage format for warm-up settings and history. Each has its own model selection and automatic switch.
+
+**Automatic (low token usage)** prefers Gemini Helium Low. The temporary agent sets `excludeDefaultComponents: true` to omit default prompt sections and built-in tools, and `inheritCustomizations: false` to exclude inherited customizations. Recent activity shows the total tokens reported by AGY when available. Actual usage varies.
+
+Automatic warm-up is off by default. When enabled, it sends one request after a detected reset if all quotas have capacity, even when several reset together.
 
 ## Warm up Codex
 
@@ -64,6 +74,6 @@ AIQuota checks at startup and when a reset is due. Use **Refresh Now** for an im
 
 ## Preferences and diagnostics
 
-The unencrypted `AIQuota.db` beside the executable stores preferences, reset notification state, the latest 20 warm-ups per account, usage, hashed account identifiers, session paths and read positions. Keep it private. Exit before updating or moving the app and preserve this database. If moving the folder, disable **Run at Startup** first and enable it again at the new location. On upgrade, AIQuota renames `usage.db` to `AIQuota.db` if the new file does not exist.
+The unencrypted `AIQuota.db` beside the executable stores preferences, reset notification state, the latest 20 warm-ups for each Codex account and for the local Antigravity installation, usage, hashed account identifiers, session paths and read positions. Keep it private. Exit before updating or moving the app and preserve this database. If moving the folder, disable **Run at Startup** first and enable it again at the new location. On upgrade, AIQuota renames `usage.db` to `AIQuota.db` if the new file does not exist.
 
 On upgrade, AIQuota imports legacy `settings.json` and recoverable warm-up activity from the old log once. It keeps `settings.json.bak` after migration. Subsequent launches read settings and warm-up history from the database. `AIQuota.log` is for diagnostics only and retains recent entries when it reaches 5 MiB.

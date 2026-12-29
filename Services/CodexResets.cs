@@ -2,38 +2,43 @@ using System.Text.Json;
 
 namespace AIQuota;
 
-sealed record ResetNotice(DateTimeOffset Time, bool Banked, bool Before)
+sealed record ResetNotice(DateTimeOffset TargetTime, bool IsEstimated)
 {
-    const string Feed = "https://raw.githubusercontent.com/vertopolkaLF/codex-minibar/main/data/codex-resets.json";
+    const string Feed = "https://gpt-resets.com/api/v1/status";
     static readonly HttpClient Client = new()
     {
-        Timeout = TimeSpan.FromSeconds(15),
+        Timeout = TimeSpan.FromSeconds(10),
         MaxResponseContentBufferSize = 256 * 1024
     };
 
     public static async Task<ResetNotice[]> Fetch(CancellationToken token)
     {
         var data = await Client.GetByteArrayAsync(Feed, token);
-        return Parse(data);
+        return Parse(data, DateTimeOffset.UtcNow);
     }
 
-    internal static ResetNotice[] Parse(ReadOnlyMemory<byte> data)
+    internal static ResetNotice[] Parse(ReadOnlyMemory<byte> data, DateTimeOffset now)
     {
         using var document = JsonDocument.Parse(data);
         var root = document.RootElement;
-        if (root.GetProperty("schema_version").GetInt32() is not (1 or 2))
-            throw new InvalidDataException("Unsupported reset feed version");
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("data", out var status) ||
+            status.ValueKind != JsonValueKind.Object)
+            throw new JsonException("Missing reset status data");
 
-        var notices = new List<ResetNotice>();
-        foreach (var entry in root.GetProperty("resets").EnumerateArray())
+        var notices = new List<ResetNotice>(2);
+        Add("scheduled_reset", "scheduled_for", false);
+        Add("active_watch", "expires_at", true);
+        return notices.ToArray();
+
+        void Add(string key, string field, bool estimated)
         {
-            var type = entry.GetProperty("type").GetString();
-            var timing = entry.TryGetProperty("timing", out var value) ? value.GetString() : "exact";
-            if (type is not ("forced" or "banked") || timing is not ("exact" or "before"))
-                continue;
-            var time = entry.GetProperty("reset_at").GetDateTimeOffset();
-            notices.Add(new(time, type == "banked", timing == "before"));
+            if (!status.TryGetProperty(key, out var entry) || entry.ValueKind != JsonValueKind.Object ||
+                !entry.TryGetProperty("reset_type", out var type) || type.ValueKind != JsonValueKind.String ||
+                !type.ValueEquals("full") || !entry.TryGetProperty(field, out var timestamp) ||
+                timestamp.ValueKind != JsonValueKind.String || !timestamp.TryGetDateTimeOffset(out var target) ||
+                target <= now)
+                return;
+            notices.Add(new(target.ToUniversalTime(), estimated));
         }
-        return notices.OrderBy(n => n.Time).ToArray();
     }
 }

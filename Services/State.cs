@@ -24,26 +24,33 @@ static class State
     internal static Settings Load(string database, string legacyPath, string legacyLog)
     {
         using var db = new UsageStore(database);
-        if (db.LoadSettings() is { } existing)
-        {
-            UpgradeSettings(existing);
-            return existing;
-        }
-
-        var settings = File.Exists(legacyPath)
-            ? JsonSerializer.Deserialize(File.ReadAllBytes(legacyPath), QuotaJson.Default.Settings) ?? throw new JsonException()
-            : new Settings();
+        var stored = db.LoadSettingsData();
+        var data = stored ?? (File.Exists(legacyPath) ? File.ReadAllBytes(legacyPath) : null);
+        using var doc = data == null ? null : JsonDocument.Parse(data);
+        var settings = doc == null ? new Settings() :
+            doc.RootElement.Deserialize(QuotaJson.Default.Settings) ?? throw new JsonException();
         UpgradeSettings(settings);
+        var legacy = doc != null && !doc.RootElement.TryGetProperty(nameof(Settings.Warmups), out _)
+            ? doc.RootElement.Deserialize(QuotaJson.Default.LegacyWarmups) : null;
+        if (stored != null && legacy == null) return settings;
+
         db.Begin();
+        if (legacy != null)
+        {
+            settings.Warmups[CodexProvider.WarmupKey] = new(legacy.CodexWarmup, legacy.AutomaticModel, legacy.AutomaticEffort);
+            settings.Warmups[AntigravityProvider.WarmupKey] = new(legacy.AgyWarmup, legacy.AgyModel, legacy.AgyEffort);
+            foreach (var run in legacy.AgyHistory ?? [])
+                db.WriteWarmup(AntigravityProvider.HistoryKey, run);
+        }
         db.WriteSettings(settings);
-        if (settings.WarmupAccount is string current && File.Exists(legacyLog))
+        if (stored == null && settings.WarmupAccount is string current && File.Exists(legacyLog))
         {
             foreach (var key in settings.OtherAccounts.Keys.Append(current))
                 foreach (var run in WarmupLog.ImportLegacy(legacyLog, key, settings.OtherAccounts.Count == 0))
                     db.WriteWarmup(key, run);
         }
         db.Commit();
-        if (File.Exists(legacyPath) && !File.Exists(legacyPath + ".bak"))
+        if (stored == null && File.Exists(legacyPath) && !File.Exists(legacyPath + ".bak"))
         {
             try { File.Move(legacyPath, legacyPath + ".bak"); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -76,14 +83,14 @@ static class State
         }
     }
 
-    public static bool Save(Settings settings) => Save(settings, null);
+    public static bool Save(Settings settings) => Save(settings, null, null);
 
-    public static bool Save(Settings settings, WarmupRun? run)
+    public static bool Save(Settings settings, string? historyKey, WarmupRun? run)
     {
         if (loadFailed) return false;
         try
         {
-            Save(UsageStore.DefaultPath, settings, run);
+            Save(UsageStore.DefaultPath, settings, historyKey, run);
             return true;
         }
         catch (Exception ex)
@@ -93,12 +100,12 @@ static class State
         }
     }
 
-    internal static void Save(string path, Settings settings, WarmupRun? run)
+    internal static void Save(string path, Settings settings, string? historyKey, WarmupRun? run)
     {
         using var db = new UsageStore(path);
         db.Begin();
         db.WriteSettings(settings);
-        if (run != null && settings.WarmupAccount is string key) db.WriteWarmup(key, run);
+        if (run != null) db.WriteWarmup(historyKey ?? throw new InvalidOperationException("Missing warm-up history key"), run);
         db.Commit();
     }
 

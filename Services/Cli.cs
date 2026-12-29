@@ -43,7 +43,8 @@ static class Cli
         }
     }
 
-    public static async Task<string> Execute(string name, string arguments, Func<Process, CancellationToken, Task<string>> read, CancellationToken token)
+    public static async Task<T> Execute<T>(string name, string arguments, Func<Process, CancellationToken, Task<T>> read,
+        CancellationToken token, string? agentDefinition = null)
     {
         DirectoryInfo directory;
         try { directory = Directory.CreateTempSubdirectory("AIQuota-"); }
@@ -51,13 +52,36 @@ static class Cli
         {
             throw new WarmupStartException(ex);
         }
+        var agents = Path.Combine(directory.FullName, ".agents", "agents");
+        var agentFile = Path.Combine(agents, "aiquota-warmup.md");
         try
         {
+            if (agentDefinition != null)
+            {
+                try
+                {
+                    Directory.CreateDirectory(agents);
+                    await File.WriteAllTextAsync(agentFile, agentDefinition, token);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    throw new WarmupStartException(ex);
+                }
+            }
             return await RunProcess(name, arguments, read, token, directory.FullName);
         }
         finally
         {
-            try { directory.Delete(); }
+            try
+            {
+                if (agentDefinition != null && Directory.Exists(agents))
+                {
+                    File.Delete(agentFile);
+                    Directory.Delete(agents);
+                    Directory.Delete(Path.Combine(directory.FullName, ".agents"));
+                }
+                directory.Delete();
+            }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Log.Error("Temporary directory cleanup", ex); }
         }
     }

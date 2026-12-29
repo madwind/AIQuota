@@ -25,9 +25,7 @@ class Settings
     public bool DockRight { get; set; } = true;
     public bool DockBottom { get; set; } = true;
     public bool Hidden { get; set; }
-    public bool CodexWarmup { get; set; }
-    public string? AutomaticModel { get; set; }
-    public string? AutomaticEffort { get; set; }
+    public Dictionary<string, WarmupPreferences> Warmups { get; set; } = new();
     public long WarmupUntil { get; set; }
     public long WeeklyWarmupUntil { get; set; }
     public string? WarmupAccount { get; set; }
@@ -54,5 +52,10 @@ class Settings
     public Dictionary<string, Cycle> Cycles { get; set; } = new();
 }
 
+// Read only during the upgrade from the original flat preferences.
+record LegacyWarmups(bool CodexWarmup, string? AutomaticModel, string? AutomaticEffort,
+    bool AgyWarmup, string? AgyModel, string? AgyEffort, WarmupRun[]? AgyHistory);
+
+[JsonSerializable(typeof(LegacyWarmups))]
 [JsonSerializable(typeof(Settings))]
 partial class QuotaJson : JsonSerializerContext;

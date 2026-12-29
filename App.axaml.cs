@@ -12,19 +12,18 @@ namespace AIQuota;
 public partial class App : Application
 {
     readonly Settings settings = State.Load();
-    readonly Reading[] readings = [new(new CodexProvider()), new(new AntigravityProvider())];
+    readonly Reading[] readings;
+    public App() => readings = [new(new CodexProvider()), new(new AntigravityProvider(), AntigravityProvider.HistoryKey)];
     readonly CancellationTokenSource stop = new();
     readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromSeconds(1) };
     TrayIcon tray = null!;
-    WarmupWindow? preview;
-    Task manualWarmup = Task.CompletedTask;
+    readonly Dictionary<Reading, WarmupWindow> warmupWindows = new();
     readonly SessionWatcher sessions = new();
     Task localUpdate = Task.CompletedTask;
     Task resetUpdate = Task.CompletedTask;
     DateTimeOffset nextResetCheck;
-    ResetNotice[] notices = [];
-    UsageWindow? usage;
-    Reading Codex => readings.Single(r => r.Provider is IWarmupProvider);
+    readonly Dictionary<Reading, UsageWindow> usageWindows = new();
+    Reading Codex => readings.Single(r => r.Provider is CodexProvider);
     Overlay window = null!;
     bool quitting;
     readonly DispatcherTimer hover = new() { Interval = TimeSpan.FromMilliseconds(40) };
@@ -42,14 +41,15 @@ public partial class App : Application
         tray = new();
         ApplyTheme();
         window = new Overlay();
-        window.WarmupRequested += WarmUp;
+        window.WarmupRequested += ShowWarmup;
         window.UsageRequested += ShowUsage;
-        Codex.WarmupChanged += () =>
-        {
-            if (quitting) return;
-            UpdateWarmupUi();
-            RenderOverlay();
-        };
+        foreach (var reading in readings)
+            reading.WarmupChanged += () =>
+            {
+                if (quitting) return;
+                UpdateWarmupUi();
+                RenderOverlay();
+            };
         Win32Properties.AddWndProcHookCallback(window, OnWindowMessage);
         hover.Tick += (_, _) => UpdateHover();
         if (settings.X is int x && settings.Y is int y) window.Position = new(x, y);
@@ -74,7 +74,8 @@ public partial class App : Application
             if (window.IsVisible) window.Tick();
             if (resetUpdate.IsCompleted && DateTimeOffset.UtcNow >= nextResetCheck)
                 resetUpdate = RefreshResetNotices();
-            if (Codex.QuotaUnavailable) preview?.UpdateState();
+            foreach (var (reading, dialog) in warmupWindows)
+                if (reading.QuotaUnavailable) dialog.UpdateState();
             Refresh(false);
             if (!Codex.Busy && localUpdate.IsCompleted && sessions.Drain() is { Length: > 0 } files)
                 localUpdate = UpdateLocal(files);
@@ -97,8 +98,8 @@ public partial class App : Application
         nextResetCheck = DateTimeOffset.UtcNow.AddHours(1);
         try
         {
-            notices = await ResetNotice.Fetch(stop.Token);
-            Log.Info($"Codex reset feed entries={notices.Length} first={notices.FirstOrDefault()?.Time:O}", Log.Category.Codex);
+            Codex.ResetNotices = await ResetNotice.Fetch(stop.Token);
+            Log.Info($"Codex reset notices count={Codex.ResetNotices.Length}", Log.Category.Codex);
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
         catch (Exception ex)
@@ -263,7 +264,9 @@ public partial class App : Application
                 settings.Theme == theme, themes);
         menu.Items.Add(new NativeMenuItem(T("Theme")) { Menu = themes });
         menu.Items.Add(new NativeMenuItemSeparator());
-        Add(T("Codex Warm-Up…"), WarmUp);
+        foreach (var reading in readings)
+            if (reading.Provider is IWarmupProvider warmup)
+                Add(T(warmup.Profile.Title + "…"), () => ShowWarmup(reading));
         Add(T("Quota Reset Notifications"), () => settings.Toast = !settings.Toast, settings.Toast);
         Add(T("Notification Sound"), () => settings.Sound = !settings.Sound, settings.Sound);
         var startup = WindowsPlatform.Startup;
@@ -274,7 +277,8 @@ public partial class App : Application
         }, startup);
         menu.Items.Add(new NativeMenuItemSeparator());
         Add(T("Refresh Now"), () => Refresh(true));
-        Add(T("Usage history…"), () => ShowUsage(UsagePeriod.Day));
+        foreach (var reading in readings)
+            Add(reading.Provider.DisplayName + " " + T("Usage history…"), () => ShowUsage(reading, UsagePeriod.Day));
         Add(T("Exit"), Exit);
         tray.Menu = menu;
     }
@@ -285,38 +289,41 @@ public partial class App : Application
         Localization.Language = settings.Language = language;
         RenderOverlay();
         UpdateWarmupUi();
-        if (preview != null)
+        foreach (var (reading, dialog) in warmupWindows.ToArray())
         {
-            preview.Close();
-            WarmUp();
+            dialog.Close();
+            ShowWarmup(reading);
         }
-        if (usage != null)
+        foreach (var (reading, dialog) in usageWindows.ToArray())
         {
-            var period = usage.Period;
-            usage.Close();
-            ShowUsage(period);
+            var period = dialog.Period;
+            dialog.Close();
+            ShowUsage(reading, period);
         }
     }
 
-    void ShowUsage(UsagePeriod period)
+    void ShowUsage(Reading reading, UsagePeriod period)
     {
-        if (usage == null)
+        if (quitting) return;
+        if (usageWindows.TryGetValue(reading, out var dialog))
         {
-            usage = new UsageWindow(period, () => settings.WarmupAccount);
-            usage.Rebuilt += async () =>
-            {
-                await Codex.ReadTokens(settings, stop.Token, []);
-                if (!quitting) RenderOverlay();
-            };
-            usage.Closed += (_, _) => usage = null;
-            usage.Show();
+            dialog.SelectPeriod(period);
+            if (dialog.WindowState == WindowState.Minimized) dialog.WindowState = WindowState.Normal;
+            dialog.Activate();
             return;
         }
-        usage.SelectPeriod(period);
-        if (usage.WindowState == WindowState.Minimized) usage.WindowState = WindowState.Normal;
-        usage.Activate();
+        var source = reading.CreateUsageSource();
+        dialog = new UsageWindow(period, source);
+        if (source.CanRebuild)
+            dialog.Rebuilt += async () =>
+            {
+                await reading.ReadTokens(settings, stop.Token, []);
+                if (!quitting) RenderOverlay();
+            };
+        usageWindows.Add(reading, dialog);
+        dialog.Closed += (_, _) => usageWindows.Remove(reading);
+        dialog.Show();
     }
-
 
     void Refresh(bool force)
     {
@@ -331,8 +338,8 @@ public partial class App : Application
 
     void RenderOverlay()
     {
-        window.RenderData(readings, settings, notices);
-        var pending = Codex.Warming || Codex.NeedsWarmup(settings);
+        window.RenderData(readings, settings);
+        var pending = readings.Any(r => r.Warming || r.NeedsWarmup(settings));
         if (pending == warmupVisible || quitting) return;
         warmupVisible = pending;
         if (settings.Hidden)
@@ -346,10 +353,14 @@ public partial class App : Application
 
     void UpdateWarmupUi()
     {
-        preview?.UpdateState();
-        var status = Codex.WarmupProgress is { } progress ? TranslateStatus(progress) : (Codex.SuggestWarmup(settings)
-            ? T("Codex warm-up recommended") : "Codex" + TranslateStatus(Codex.Status));
-        tray.ToolTipText = "AIQuota · " + status;
+        foreach (var dialog in warmupWindows.Values) dialog.UpdateState();
+        string Status(Reading reading)
+        {
+            var detail = reading.WarmupProgress is { } progress ? TranslateStatus(progress) :
+                reading.SuggestWarmup(settings) ? T("Warm-up recommended.") : TranslateStatus(reading.Status).TrimStart(' ', '·');
+            return reading.Provider.DisplayName + (detail.Length == 0 ? "" : " · " + detail);
+        }
+        tray.ToolTipText = "AIQuota\n" + string.Join("\n", readings.Select(Status));
     }
 
     bool SaveWarmup(Settings preferences)
@@ -361,23 +372,22 @@ public partial class App : Application
         return true;
     }
 
-    void WarmUp()
+    void ShowWarmup(Reading reading)
     {
         if (quitting) return;
-        if (preview != null)
+        if (warmupWindows.TryGetValue(reading, out var dialog))
         {
-            preview.WindowState = WindowState.Normal;
-            preview.Activate();
+            dialog.WindowState = WindowState.Normal;
+            dialog.Activate();
             return;
         }
-        preview = new WarmupWindow(settings, Codex, SaveWarmup,
-            options =>
-            {
-                if (!quitting && Codex.CanWarmUp)
-                    manualWarmup = Codex.WarmUpNow(settings, stop.Token, State.Save, options);
-            });
-        preview.Closed += (_, _) => preview = null;
-        preview.Show();
+        dialog = new WarmupWindow(settings, reading, SaveWarmup, options =>
+        {
+            if (!quitting) reading.StartManualWarmup(settings, stop.Token, options);
+        });
+        warmupWindows.Add(reading, dialog);
+        dialog.Closed += (_, _) => warmupWindows.Remove(reading);
+        dialog.Show();
     }
 
     async Task UpdateLocal(string[] files)
@@ -393,7 +403,7 @@ public partial class App : Application
         RenderOverlay();
         await refresh;
         if (quitting) return;
-        if (reading == Codex) UpdateWarmupUi();
+        UpdateWarmupUi();
         RenderOverlay();
         Dispatcher.UIThread.Post(Fit, DispatcherPriority.Background);
     }
@@ -404,12 +414,13 @@ public partial class App : Application
         quitting = true;
         timer.Stop();
         hover.Stop();
-        preview?.Close();
-        usage?.Close();
+        foreach (var dialog in warmupWindows.Values.ToArray()) dialog.Close();
+        foreach (var dialog in usageWindows.Values.ToArray()) dialog.Close();
         window.Hide();
         stop.Cancel();
         sessions.Dispose();
-        await Task.WhenAll(readings.Select(r => r.Running ?? Task.CompletedTask).Append(manualWarmup).Append(localUpdate));
+        await Task.WhenAll(readings.Select(r => r.Running ?? Task.CompletedTask)
+            .Concat(readings.Select(r => r.ManualWarmup)).Append(localUpdate));
         State.Save(settings);
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop) desktop.Shutdown();
     }

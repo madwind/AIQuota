@@ -114,11 +114,10 @@ sealed class UsageStore : IDisposable
         cmd.ExecuteNonQuery();
     }
 
-    public Settings? LoadSettings()
+    public byte[]? LoadSettingsData()
     {
         using var cmd = Command("SELECT data FROM preferences WHERE id=1");
-        if (cmd.ExecuteScalar() is not byte[] data) return null;
-        return JsonSerializer.Deserialize(data, QuotaJson.Default.Settings) ?? throw new JsonException();
+        return cmd.ExecuteScalar() as byte[];
     }
 
     public void WriteSettings(Settings settings) =>

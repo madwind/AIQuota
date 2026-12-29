@@ -4,7 +4,7 @@
 
 AIQuota 在 Windows x64 桌面上显示 Codex 和 Google Antigravity 的剩余额度、当地重置时间和倒计时。隐藏悬浮窗后，程序仍会在后台检查额度。
 
-程序启动时及此后每小时从 GitHub 读取 [Codex 重置公告](https://raw.githubusercontent.com/vertopolkaLF/codex-minibar/main/data/codex-resets.json)。面板按本地时间单独显示全局重置和重置次数发放公告，悬停可查看时间详情。顶部倒计时取全局重置、5 小时和 7 天窗口中最近的有效时间。周额度耗尽时只比较全局和周重置。发放重置次数不参与倒计时。公告过期 24 小时后隐藏。
+程序启动时及此后每小时查询 [GPT Resets 状态接口](https://gpt-resets.com/api/v1/status)。数据来自 [GPT Resets](https://gpt-resets.com/)（[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)）。面板逐行显示所有有效的全局重置预告。明确排期显示公告给出的本地时间，该时间可能是最晚重置时间。未确认的预告在有效期后标注“（未确认）”，悬停可查看精确到秒的本地时间。只有明确时间参与顶部倒计时。预告到期自动隐藏，查询失败时保留仍有效的预告。第三方预测和重置卡公告不显示。
 
 ## 开始使用
 
@@ -21,7 +21,7 @@ AIQuota 在 Windows x64 桌面上显示 Codex 和 Google Antigravity 的剩余�
 
 ### Codex 本机 Token
 
-点击悬浮窗的 **本机 Token** 数字查看对应周期，或右键托盘选择 **用量统计…**。可切换 5 小时、7 天、每日和每月。柱状图显示最近最多 12 期，向下滚动表格可查看更早记录。按 F5 增量刷新，Esc 关闭。
+点击悬浮窗的 **本机 Token** 数字查看对应周期，或右键托盘选择 **Codex 用量统计…**。可切换 5 小时、7 天、每日和每月。柱状图显示最近最多 12 期，向下滚动表格可查看更早记录。按 F5 增量刷新，Esc 关闭。
 
 首次启动时，AIQuota 把现有会话里的统计数据导入程序目录的 `AIQuota.db`。之后启动只检查文件信息并读取变化部分。打开统计窗口直接查询数据库。删除原始会话不会自动删除已导入的统计。
 
@@ -32,6 +32,16 @@ AIQuota 在 Windows x64 桌面上显示 Codex 和 Google Antigravity 的剩余�
 5 小时和每周额度下方分别显示本周期的 Token 总量。悬停在“本机 Token”一行可查看起算时间和精确数值。确认额度重置后，如果本地还有上期记录，提示中也会显示上期用量。
 
 本机 Token 统计读取 `CODEX_HOME`（默认 `~/.codex`）下的 `sessions` 和 `archived_sessions`，不上传日志或另存对话。统计合并所有账号，无法覆盖其他设备、临时会话和导入前已删除的记录。两个窗口可能重叠，数值不能相加或直接换算成额度百分比。
+
+## Antigravity 预热
+
+点击悬浮窗中的“本机 Token”查看 Antigravity 周、日、月统计。程序只读本机 `~/.gemini/antigravity-cli/conversations/*.db` 的步骤元数据，按最新周重置时间推算周期。统计合并所有本机账号，输入包含缓存读取，输出包含推理。删除会话后对应记录不再计入。CLI 存储格式变化可能导致漏计。
+
+点击 Antigravity 旁的“预热”或托盘菜单的“Antigravity 预热…”打开独立窗口。选择模型和推理强度后，点击“立即预热”发送一次请求。每次请求都会消耗额度。两边共用预热设置和历史记录的存储格式，模型和自动开关各自独立。
+
+“自动（低 Token 消耗）”优先选择 Gemini Helium Low。预热使用临时代理，通过 `excludeDefaultComponents` 排除默认提示和内置工具，通过 `inheritCustomizations: false` 关闭自定义配置继承。最近记录显示 AGY 返回的总 Token 数，实际用量可能变化。
+
+自动预热默认关闭。开启后，程序检测到额度重置且各项额度都有剩余时发送一次请求。多项额度同时重置只发送一次。
 
 ## Codex 预热
 
@@ -64,6 +74,6 @@ AIQuota 在 Windows x64 桌面上显示 Codex 和 Google Antigravity 的剩余�
 
 ## 设置和日志
 
-程序目录的 `AIQuota.db` 保存设置、重置提醒状态、每个账号最近 20 次预热记录、用量、账号标识摘要、会话文件路径和读取位置。数据库未加密，请勿随意分享。升级或迁移前先退出程序并保留数据库。移动目录前先关闭开机自启，换到新位置后重新开启。 升级时如果没有 `AIQuota.db`，程序会自动将旧版 `usage.db` 改名。
+程序目录的 `AIQuota.db` 保存设置、重置提醒状态、每个 Codex 账号和本机 Antigravity 各自最近 20 次预热记录、用量、账号标识摘要、会话文件路径和读取位置。数据库未加密，请勿随意分享。升级或迁移前先退出程序并保留数据库。移动目录前先关闭开机自启，换到新位置后重新开启。 升级时如果没有 `AIQuota.db`，程序会自动将旧版 `usage.db` 改名。
 
 首次升级时，程序会一次性导入旧版 `settings.json` 和旧日志中可恢复的预热记录。迁移成功后保留 `settings.json.bak` 作为备份。以后只从数据库读取设置和预热历史。`AIQuota.log` 仅供诊断，达到 5 MiB 后保留近期记录。

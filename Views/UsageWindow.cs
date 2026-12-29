@@ -9,7 +9,7 @@ namespace AIQuota;
 
 sealed class UsageWindow : Window
 {
-    readonly CodexTokens source = new();
+    readonly UsageSource source;
     readonly CancellationTokenSource stop = new();
     readonly Button refresh = new() { Content = T("Refresh (F5)") };
     readonly Button rebuild = new() { Content = T("Rebuild…"), Margin = new Thickness(0, 0, 8, 0) };
@@ -29,11 +29,12 @@ sealed class UsageWindow : Window
     static TextBlock Text(string value, double size = 13, double opacity = 1) =>
         new() { Text = value, FontSize = size, Opacity = opacity, VerticalAlignment = VerticalAlignment.Center };
 
-    readonly Func<string?>? currentAccount;
-    public UsageWindow(UsagePeriod period, Func<string?>? account = null)
+    public UsageWindow(UsagePeriod period, UsageSource source)
     {
-        currentAccount = account;
-        Title = "AIQuota · Codex · " + T("Usage history");
+        this.source = source;
+        Title = $"AIQuota · {source.Name} · {T("Usage history")}";
+        rebuild.IsVisible = source.CanRebuild;
+        tabs[(int)UsagePeriod.FiveHours].IsVisible = source.HasFiveHours;
         Width = 1080;
         Height = 690;
         MinWidth = 985;
@@ -96,8 +97,7 @@ sealed class UsageWindow : Window
         summary.Text = T(rebuildUsage ? "Rebuilding local usage…" : "Reading local sessions…");
         try
         {
-            var account = currentAccount?.Invoke();
-            var result = await Task.Run(() => source.History(stop.Token, account, import, rebuildUsage), stop.Token);
+            var result = await source.Load(stop.Token, import, rebuildUsage);
             if (stop.IsCancellationRequested) return;
             history = result;
             SelectPeriod(Period);
@@ -122,6 +122,7 @@ sealed class UsageWindow : Window
 
     public void SelectPeriod(UsagePeriod period)
     {
+        if (period == UsagePeriod.FiveHours && !source.HasFiveHours) period = UsagePeriod.Week;
         Period = period;
         for (var i = 0; i < tabs.Length; i++) tabs[i].Classes.Set("accent", i == (int)period);
         if (history == null) return;
@@ -143,7 +144,7 @@ sealed class UsageWindow : Window
         scroll.Offset = default;
         var cycles = Period is UsagePeriod.FiveHours or UsagePeriod.Week;
         note.Text = T("Local sessions · all accounts") + "   ·   " + T("Cache is part of input. Reasoning is part of output.") +
-            (cycles ? "\n" + T("Quota is the last observed value. Tracked windows use the current account. Early reset times are approximate.") : "");
+            (cycles ? "\n" + T(source.CycleNote) : "");
         chart.IsVisible = rows.Length > 0;
         if (rows.Length == 0)
         {
@@ -175,7 +176,7 @@ sealed class UsageWindow : Window
             chart.Children.Add(column);
         }
         headings.Children.Add(Line(true, T("Period"), cycles ? T("Status") : "", T("Total"), T("Input"), T("Cached"), T("Output"),
-            T("Reasoning"), cycles ? T("Used") : T("Cache hit")));
+            T("Reasoning"), cycles && source.TracksQuota ? T("Used") : T("Cache hit")));
         foreach (var row in rows)
         {
             var t = row.Tokens;

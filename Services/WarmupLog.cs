@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace AIQuota;
@@ -8,11 +9,24 @@ static partial class WarmupLog
     const string LegacyPrompt = "Reply only OK. Do not use tools.";
     internal const int Limit = 20;
 
-    internal static string Exchange(string reply, bool forLog = false)
+    internal static string? Usage(JsonElement usage, string total, string input, string cached, string output, string reasoning)
+    {
+        long? Count(string key) => usage.ValueKind == JsonValueKind.Object &&
+            usage.TryGetProperty(key, out var field) && field.ValueKind == JsonValueKind.Number &&
+            field.TryGetInt64(out var value) && value >= 0 ? value : null;
+        if (Count(total) is not long tokens) return null;
+        var result = $"{tokens} tokens";
+        foreach (var (key, label) in new[] { (input, "Input"), (cached, "Cached"), (output, "Output"), (reasoning, "Reasoning") })
+            if (Count(key) is long value) result += $" · {label} · {value}";
+        return result;
+    }
+
+    internal static string Exchange(string reply, bool forLog = false, string? usage = null)
     {
         var text = string.IsNullOrWhiteSpace(reply) ? "(no output)" :
             forLog && !reply.Equals("OK", StringComparison.OrdinalIgnoreCase) ? "(not stored)" : reply;
-        return $"Prompt: {CodexProvider.WarmupMessage} · Reply: {text}";
+        var prefix = usage == null ? "" : usage + " · ";
+        return $"{prefix}Prompt: {IWarmupProvider.Message} · Reply: {text}";
     }
 
 
