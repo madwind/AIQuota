@@ -45,6 +45,9 @@ sealed class CodexProvider : IQuotaProvider, IWarmupProvider
         return primary == 0 && weekly == 0 ? null : new(primary, weekly);
     }
 
+    public bool Pending(Settings settings, Pool[] candidates, long observedAt) =>
+        PendingWarmup(settings, candidates, observedAt) != null;
+
     public bool ReserveWarmup(Settings settings, Pool[] pools, long now)
     {
         if (!Profile.Read(settings).Enabled || PendingWarmup(settings, pools, now) is not { } pending) return false;

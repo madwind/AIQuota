@@ -26,6 +26,7 @@ class Settings
     public bool DockBottom { get; set; } = true;
     public bool Hidden { get; set; }
     public Dictionary<string, WarmupPreferences> Warmups { get; set; } = new();
+    public Dictionary<string, long> WarmupDeadlines { get; set; } = new();
     public long WarmupUntil { get; set; }
     public long WeeklyWarmupUntil { get; set; }
     public string? WarmupAccount { get; set; }

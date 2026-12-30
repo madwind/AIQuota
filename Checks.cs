@@ -9,6 +9,76 @@ namespace AIQuota;
 
 static class Checks
 {
+    sealed class FeedHandler : HttpMessageHandler
+    {
+        public string Status = """{"revision":"a"}""";
+        public string Recent = "";
+        public int Downloads;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            var recent = request.RequestUri!.AbsolutePath == "/recent";
+            if (recent) Downloads++;
+            return Task.FromResult(new HttpResponseMessage
+            {
+                Content = new StringContent(recent ? Recent : Status)
+            });
+        }
+    }
+
+    static async Task CheckResetFeed(Action<bool, string?> check)
+    {
+        var now = DateTimeOffset.UtcNow.ToOffset(TimeSpan.FromHours(8));
+        var future = now.AddHours(1);
+        var handler = new FeedHandler();
+        using var client = new HttpClient(handler) { BaseAddress = new("https://example.invalid/") };
+        var feed = new CodexResets(client);
+        string Snapshot(string revision, string phase, DateTimeOffset checkedAt) => $$$"""
+            {"revision":"{{{revision}}}","checkedAt":"{{{checkedAt:O}}}","historyFrom":"{{{now.AddDays(-7):O}}}","events":[
+              {"id":"one","url":"source","type":"direct_reset","updatedAt":"{{{now:O}}}",
+               "presentation":{"phase":"announced","timeInferred":false,"expired":false},
+               "schedule":{"precision":"exact","from":"{{{future:O}}}"}},
+              {"id":"two","url":"source","type":"direct_reset","updatedAt":"{{{now:O}}}",
+               "presentation":{"phase":"in_progress","expired":true},
+               "schedule":{"precision":"deadline","through":"{{{now:O}}}"}},
+              {"id":"card","url":"source","type":"reset_credit","updatedAt":"{{{now:O}}}",
+               "presentation":{"phase":"{{{phase}}}"}},
+              {"id":"old","url":"source","type":"direct_reset","updatedAt":"{{{now.AddDays(-3):O}}}",
+               "presentation":{"phase":"announced"},"schedule":null}]}
+            """;
+        handler.Recent = Snapshot("a", "announced", now.AddMinutes(-1));
+        await feed.Refresh(default);
+        var initial = feed.Notices;
+        check(initial.Length == 2 && Overlay.NextReset([], initial) == future.ToUnixTimeSeconds(), "exact countdown");
+        var events = feed.Snapshot!.Events;
+        check(events[0].ConfirmedTime?.Offset == now.Offset && events[0].UnconfirmedTime == null, "offset");
+        check(events[1].ConfirmedTime == null && events[1].UnconfirmedTime == now &&
+            initial[1].TargetTime == now && initial[1].Until == now.AddHours(1) &&
+            events[1].Presentation?.Phase == "in_progress", "expired deadline");
+        check(events[3].ConfirmedTime == null && events[3].UnconfirmedTime == null, "missing schedule");
+        foreach (var precision in new[] { "date", "window", "approximate", "exact" })
+        {
+            var item = events[1] with { Schedule = new(precision, now, future) };
+            check(item.ConfirmedTime == null && item.UnconfirmedTime == future, precision);
+        }
+        await feed.Refresh(default);
+        check(handler.Downloads == 1, "unchanged revision");
+        handler.Status = """{"revision":"b"}""";
+        await feed.Refresh(default);
+        check(handler.Downloads == 2 && initial == feed.Notices, "mismatched revision");
+        handler.Recent = """{"revision":"b"}""";
+        try { await feed.Refresh(default); throw new InvalidOperationException("Accepted incomplete response"); }
+        catch (JsonException) { }
+        check(initial == feed.Notices, "retain previous snapshot");
+        handler.Recent = Snapshot("b", "received", now);
+        await feed.Refresh(default);
+        check(feed.Notices.Count(n => n.Credit) == 1, "public credit");
+        handler.Status = """{"revision":"c"}""";
+        handler.Recent = Snapshot("c", "completed", now);
+        await feed.Refresh(default);
+        check(!feed.Notices.Any(n => n.Credit), "duplicate credit");
+    }
+
     public static void CheckOverlay()
     {
         AppBuilder.Configure<Application>().UseWin32().UseSkia().UseHarfBuzz().SetupWithoutStarting();
@@ -36,6 +106,7 @@ static class Checks
         Reading[] readings = [new(new CodexProvider()), new(new AntigravityProvider())];
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         readings[0].UseAccount(new Settings(), "test");
+        readings[0].UpdatePools([new("codex/primary/5h", "5h", 100, now + 17960, 300)], now - 40);
         readings[0].UpdatePools([new("codex/primary/5h", "5h", 100, now + 17970, 300)], now - 30);
         readings[0].Refreshing = true;
         overlay.RenderData(readings, new Settings());
@@ -60,7 +131,13 @@ static class Checks
         scheduled.Measure(Size.Infinity);
         if (!scheduled.IsVisible || scheduled.TextWrapping != TextWrapping.NoWrap || scheduled.DesiredSize.Width > 184)
             throw new InvalidOperationException("Incorrect scheduled reset");
-        readings[0].ResetNotices = [new(DateTimeOffset.UtcNow.AddMinutes(-1), true), new(target, false)];
+        var elapsed = DateTimeOffset.UtcNow.AddMinutes(-1);
+        readings[0].ResetNotices = [new(elapsed, true), new(target, false)];
+        overlay.RenderData(readings, new Settings());
+        if (!overlay.GetLogicalDescendants().OfType<TextBlock>().Any(t =>
+            t.IsVisible && t.Text == $"全局重置 · {elapsed.ToLocalTime():MM-dd HH:mm} (已过期)"))
+            throw new InvalidOperationException("Missing expired reset time");
+        readings[0].ResetNotices = [new(elapsed.AddHours(-1), true), new(target, false)];
         overlay.RenderData(readings, new Settings());
         if (overlay.GetLogicalDescendants().OfType<TextBlock>().Single(t => t.IsVisible && t.Text?.StartsWith("全局重置 · ") == true).Text != scheduled.Text)
             throw new InvalidOperationException("Expired watch still visible");
@@ -252,6 +329,8 @@ static class Checks
                     controls.OfType<TextBlock>().Count(t => t.Text?.Contains(readings[0].WarmupHistory[0].Result) == true &&
                         t.Text.Contains('\n')) == 1;
         };
+        readings[0].UpdatePools([new("codex/primary/5h", "5h", 100, now + 18010, 300)], now + 10);
+        readings[0].UpdatePools([new("codex/primary/5h", "5h", 100, now + 18020, 300)], now + 20);
         foreach (var options in new WarmupOptions?[] { null, submitted })
         {
             locked = false;
@@ -321,30 +400,7 @@ static class Checks
             catch (InvalidDataException) { return true; }
             return false;
         }
-        var asOf = DateTimeOffset.UnixEpoch;
-        var notices = ResetNotice.Parse("""
-            {"data":{"scheduled_reset":{"reset_type":"full","scheduled_for":"1970-01-01T09:00:00+08:00"},
-                     "active_watch":{"reset_type":"full","expires_at":"1970-01-03T00:00:00Z"}}}
-            """u8.ToArray(), asOf);
-        Check(notices.SequenceEqual([new ResetNotice(asOf.AddHours(1), false), new ResetNotice(asOf.AddDays(2), true)]));
-        Check(Overlay.NextReset([], notices) == 3600);
-        foreach (var scheduledJson in new[] {
-            "null", "{}", """{"reset_type":"full","scheduled_for":null}""",
-            """{"reset_type":"full","scheduled_for":"invalid"}""",
-            """{"reset_type":"full","scheduled_for":"1970-01-01T00:00:00Z"}""",
-            """{"reset_type":"banked","scheduled_for":"1970-01-02T00:00:00Z"}"""
-        })
-        {
-            var resetJson = """
-                {"data":{"scheduled_reset":SCHEDULED,"active_watch":{"reset_type":"full","expires_at":"1970-01-03T00:00:00Z"}}}
-                """.Replace("SCHEDULED", scheduledJson);
-            Check(ResetNotice.Parse(System.Text.Encoding.UTF8.GetBytes(resetJson), asOf).Single() == new ResetNotice(asOf.AddDays(2), true));
-        }
-        Check(ResetNotice.Parse("""
-            {"data":{"latest_reset":{"reset_type":"full"},"forecast":{"by":"2030-01-01T00:00:00Z"},
-                     "active_watch":{"reset_type":"banked","expires_at":"2030-01-01T00:00:00Z"}}}
-            """u8.ToArray(), asOf).Length == 0);
-        Check(ResetNotice.Parse("""{"data":{"active_watch":null}}"""u8.ToArray(), asOf).Length == 0);
+        await CheckResetFeed(Check);
         var folder = Directory.CreateTempSubdirectory("AIQuota-check-");
         var sessions = folder.CreateSubdirectory("sessions");
         var sessionFile = Path.Combine(sessions.FullName, "test.jsonl");
@@ -716,6 +772,11 @@ static class Checks
         blocked.UseAccount(untouched, "test");
         var current = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         blocked.UpdatePools([full[0] with { Reset = current + 18000 }, full[1]], current);
+        Check(!blocked.NeedsWarmup(new()));
+        blocked.UpdatePools([full[0] with { Reset = current + 18000 }, full[1]], current + 10);
+        Check(!blocked.NeedsWarmup(new()) && blocked.Pools[0].FrozenSeconds == null);
+        blocked.UpdatePools([full[0] with { Reset = current + 18020 }, full[1]], current + 20);
+        blocked.UpdatePools([full[0] with { Reset = current + 18030 }, full[1]], current + 30);
         Check(!blocked.WarmupBlocked && blocked.SuggestWarmup(new()) && !blocked.SuggestWarmup(s));
         Check(provider.ReserveWarmup(s, full, 1002));
         s = JsonSerializer.Deserialize(JsonSerializer.Serialize(s, QuotaJson.Default.Settings), QuotaJson.Default.Settings)!;
@@ -746,9 +807,23 @@ static class Checks
         var agyReading = new Reading(agyProvider) { Refreshing = true };
         agyReading.UpdatePools([new("gemini", "Gemini", 100, null)], DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         Check(agyProvider.Profile.Select(agyModels, null, null) == new WarmupOptions("gemini-helium", "low"));
-        Check(agyProvider.Reserve(agySettings, agyReading.Pools, 0, true) == null);
+        Check(!agyReading.NeedsWarmup(agySettings));
         agyProvider.Profile.Write(agySettings, new(true));
-        Check(agyProvider.Reserve(agySettings, agyReading.Pools, 0, true) != null);
+        var probe = new Reading(agyProvider);
+        var quota = agy[0] with { Remaining = 100, Reset = current + 604800 };
+        probe.UpdatePools([quota], current);
+        Check(!probe.NeedsWarmup(agySettings));
+        probe.UpdatePools([quota], current + 60);
+        Check(!probe.NeedsWarmup(agySettings) && probe.Pools[0].FrozenSeconds == null);
+        probe.UpdatePools([quota with { Reset = quota.Reset + 120 }], current + 120);
+        probe.UpdatePools([quota with { Reset = quota.Reset + 180 }], current + 180);
+        Check(probe.NeedsWarmup(agySettings));
+        var reservation = ((IWarmupProvider)agyProvider).Reserve(agySettings, probe.Pools, current + 180, true);
+        Check(reservation != null && !probe.NeedsWarmup(agySettings));
+        reservation!.Rollback!();
+        Check(probe.NeedsWarmup(agySettings));
+        probe.UpdatePools([quota with { Remaining = 99, Reset = quota.Reset + 240 }], current + 240);
+        Check(!probe.NeedsWarmup(agySettings));
         using (var stop = new CancellationTokenSource())
         {
             List<WarmupRun> saved = [];
@@ -788,6 +863,7 @@ static class Checks
         var errors = new TestProvider { MissingModel = true };
         var attempts = new Reading(errors);
         var retry = new Settings { Warmups = { ["codex"] = new(true, choice.Model, choice.Effort) } };
+        attempts.UpdatePools([full[0] with { Reset = start + 15 }], start - 10);
         attempts.UpdatePools([full[0] with { Reset = start + 25 }], start);
         Check(!await attempts.SendWarmup(errors, retry, (_, _) => true, default));
         Check(errors.Reservations == 0 && retry.WarmupUntil == 0 && errors.Calls == 0);
@@ -840,6 +916,7 @@ static class Checks
         Check(preferences.WarmupUntil == afterManual + 18000);
         Check(!provider.ReserveWarmup(preferences, [full[0] with { Reset = afterManual + 18120 }], afterManual + 120));
         gated.Gate = new();
+        concurrent.UpdatePools([stillFull[0] with { Reset = afterManual + 18010 }], afterManual + 10);
         var autoRun = concurrent.SendWarmup(gated, preferences, (_, _) => true, default);
         Check(concurrent.Warming && !concurrent.CanWarmUp);
         Check(concurrent.WarmUpNow(preferences, default, (_, _) => true, choice).IsCompletedSuccessfully);
@@ -878,6 +955,8 @@ static class Checks
         await reading.WarmUpNow(manual, default, (_, _) => true, choice);
         Check(fake.Calls == 2 && reading.Status == " · Unconfirmed");
         manual.Warmups["codex"] = manual.Warmups["codex"] with { Enabled = true };
+        reading.UpdatePools([full[0] with { Reset = start + 17990 }], start - 10);
+        reading.UpdatePools([full[0] with { Reset = start + 18000 }], start);
         Check(await reading.SendWarmup(fake, manual, (_, _) => true, default));
         var restored = JsonSerializer.Deserialize(JsonSerializer.Serialize(manual, QuotaJson.Default.Settings), QuotaJson.Default.Settings)!;
         Check(new Settings().Language == Localization.English);
@@ -895,6 +974,9 @@ static class Checks
         Check(!JsonSerializer.Serialize(manual, QuotaJson.Default.Settings).Contains("WarmupHistory"));
         reading.UseAccount(manual, "test", Enumerable.Range(0, WarmupLog.Limit)
             .Select(i => new WarmupRun(DateTimeOffset.UtcNow.AddMinutes(-i), choice, i.ToString())).ToArray());
+        Check(!reading.NeedsWarmup(manual));
+        reading.UpdatePools([full[0] with { Reset = start + 17990 }], start - 10);
+        reading.UpdatePools([full[0] with { Reset = start + 18000 }], start);
         Check(!await reading.SendWarmup(fake, manual, (_, _) => false, default) && fake.Calls == 3);
         Check(reading.WarmupHistory.Length == WarmupLog.Limit &&
             reading.WarmupHistory[0].Result == "Skipped · Save failed" &&

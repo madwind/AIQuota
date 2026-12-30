@@ -4,7 +4,7 @@
 
 AIQuota shows remaining Codex and Google Antigravity quotas, local reset times and countdowns in a floating panel on Windows x64. It keeps checking while the panel is hidden.
 
-At startup and hourly, AIQuota checks the [GPT Resets status API](https://gpt-resets.com/api/v1/status). Data from [GPT Resets](https://gpt-resets.com/) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)). The panel shows all active global reset notices on separate lines. A scheduled time can be a deadline. When a watch is active, the panel shows the local watch expiry followed by “(unconfirmed)”. Only scheduled times enter the header countdown alongside personal quota windows. Notices disappear at expiry. Failed requests preserve an unexpired notice. Forecasts and reset credits are excluded.
+AIQuota loads [AIHOT reset events](https://aihot.news/resets) at startup and checks the revision hourly. Only explicit, non-inferred reset times enter the countdown. Deadlines and approximate times are marked unconfirmed. Expired notices show their original time for one hour after the deadline. Expiry does not confirm a reset. Notices are limited to events updated within 24 hours. A failed update preserves the last valid snapshot. New public reports of reset credit distribution appear for up to one hour. Personal reset alerts still depend on local quota checks.
 
 ## Get started
 
@@ -41,7 +41,7 @@ Choose **Warm Up** beside Antigravity or **Antigravity Warm-Up…** in the tray 
 
 **Automatic (low token usage)** prefers Gemini Helium Low. The temporary agent sets `excludeDefaultComponents: true` to omit default prompt sections and built-in tools, and `inheritCustomizations: false` to exclude inherited customizations. Recent activity shows the total tokens reported by AGY when available. Actual usage varies.
 
-Automatic warm-up is off by default. When enabled, it sends one request after a detected reset if all quotas have capacity, even when several reset together.
+Automatic warm-up is off by default. Both providers compare two readings at 100% for the same window. A fixed reset time means the countdown is running. Only a reset time that moves forward with elapsed time can trigger a recommendation or automatic request. Missing reset times never trigger one. Simultaneous windows share one request.
 
 ## Warm up Codex
 
@@ -49,7 +49,7 @@ Choose **Warm Up** on the panel or **Codex Warm-Up…** in the tray. Leave **Aut
 
 **Warm Up Now** sends one request. **Each request consumes quota** and may start a new quota window. Check **Recent activity** for the latest 20 attempts for the current account and workspace. The panel becomes interactive when a warm-up is needed or running. Amber means recommended or pending. Green means automatic warm-up is enabled with no pending request.
 
-Automatic warm-up is off by default. When enabled, either the 5-hour or weekly quota can trigger it independently if 100% remains and the next reset is within five seconds of a full window away. If both qualify at once, AIQuota sends one request. Both modes require fresh account and quota data and stop if the primary or weekly quota is exhausted.
+Automatic warm-up is off by default. When enabled, either the 5-hour or weekly quota can trigger it independently after the shared check confirms a moving reset time and the next reset is within five seconds of a full window away. If both qualify at once, AIQuota sends one request. Both modes require fresh account and quota data and stop if the primary or weekly quota is exhausted.
 
 AIQuota verifies the account and saves a reservation before sending to prevent duplicate automatic requests across restarts. An `OK` reply confirms only that the request succeeded. AIQuota checks quota again about ten seconds later to see whether a new window started.
 

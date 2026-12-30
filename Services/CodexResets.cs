@@ -1,44 +1,128 @@
+﻿using System.Net;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace AIQuota;
 
-sealed record ResetNotice(DateTimeOffset TargetTime, bool IsEstimated)
+sealed record ResetNotice(DateTimeOffset? TargetTime, bool IsEstimated, bool Credit = false,
+    DateTimeOffset? ValidUntil = null, string? Url = null, bool Expired = false)
 {
-    const string Feed = "https://gpt-resets.com/api/v1/status";
-    static readonly HttpClient Client = new()
+    public DateTimeOffset Until
     {
+        get
+        {
+            var limit = ValidUntil ?? DateTimeOffset.MaxValue;
+            return TargetTime is { } t && t < limit.AddHours(-1) ? t.AddHours(1) : limit;
+        }
+    }
+}
+
+sealed record ResetSchedule(string? Precision, DateTimeOffset? From, DateTimeOffset? Through);
+sealed record ResetObservation(DateTimeOffset? From, DateTimeOffset? Through);
+sealed record ResetReceipt(ResetObservation? Observed);
+sealed record ResetPresentation(string? Phase, bool? Expired, bool? TimeInferred, bool? FormUnclear,
+    string? RoundId, ResetReceipt? Receipt);
+
+sealed record ResetEvent(string Id, string Type, DateTimeOffset UpdatedAt, string Url,
+    ResetSchedule? Schedule, ResetPresentation? Presentation)
+{
+    public string Round => string.IsNullOrWhiteSpace(Presentation?.RoundId) ? Id : Presentation.RoundId;
+    public string? Kind => Presentation?.FormUnclear == true ? null : Type switch
+    {
+        "direct_reset" or "reset_credit" => Type,
+        _ => null
+    };
+    public DateTimeOffset? ConfirmedTime => Schedule?.Precision == "exact" && Presentation?.TimeInferred == false
+        ? Schedule.Through ?? Schedule.From : null;
+    public DateTimeOffset? UnconfirmedTime => ConfirmedTime != null ? null : Schedule?.Precision switch
+    {
+        "exact" or "approximate" => Schedule.Through ?? Schedule.From,
+        "deadline" or "date" or "window" => Schedule.Through,
+        _ => null
+    };
+    public bool Issued => Presentation?.Phase is "received" or "completed" ||
+        Presentation?.Receipt?.Observed is { From: not null } or { Through: not null };
+}
+
+sealed record ResetSnapshot(string Revision, DateTimeOffset CheckedAt, DateTimeOffset HistoryFrom, ResetEvent[] Events);
+
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
+    GenerationMode = JsonSourceGenerationMode.Metadata)]
+[JsonSerializable(typeof(ResetSnapshot))]
+partial class ResetJson : JsonSerializerContext;
+
+sealed class CodexResets
+{
+    static readonly HttpClient Client = new(new HttpClientHandler { AutomaticDecompression = DecompressionMethods.GZip })
+    {
+        BaseAddress = new("https://aihot.news/api/v1/codex-resets/"),
         Timeout = TimeSpan.FromSeconds(10),
-        MaxResponseContentBufferSize = 256 * 1024
+        MaxResponseContentBufferSize = 4 * 1024 * 1024
     };
 
-    public static async Task<ResetNotice[]> Fetch(CancellationToken token)
+    readonly HttpClient http;
+    readonly HashSet<string> issued = [];
+    internal ResetSnapshot? Snapshot { get; private set; }
+    public ResetNotice[] Notices { get; private set; } = [];
+
+    public CodexResets(HttpClient? client = null) => http = client ?? Client;
+
+    public async Task Refresh(CancellationToken token)
     {
-        var data = await Client.GetByteArrayAsync(Feed, token);
-        return Parse(data, DateTimeOffset.UtcNow);
-    }
-
-    internal static ResetNotice[] Parse(ReadOnlyMemory<byte> data, DateTimeOffset now)
-    {
-        using var document = JsonDocument.Parse(data);
-        var root = document.RootElement;
-        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("data", out var status) ||
-            status.ValueKind != JsonValueKind.Object)
-            throw new JsonException("Missing reset status data");
-
-        var notices = new List<ResetNotice>(2);
-        Add("scheduled_reset", "scheduled_for", false);
-        Add("active_watch", "expires_at", true);
-        return notices.ToArray();
-
-        void Add(string key, string field, bool estimated)
+        string? revision = null;
+        if (Snapshot != null)
         {
-            if (!status.TryGetProperty(key, out var entry) || entry.ValueKind != JsonValueKind.Object ||
-                !entry.TryGetProperty("reset_type", out var type) || type.ValueKind != JsonValueKind.String ||
-                !type.ValueEquals("full") || !entry.TryGetProperty(field, out var timestamp) ||
-                timestamp.ValueKind != JsonValueKind.String || !timestamp.TryGetDateTimeOffset(out var target) ||
-                target <= now)
-                return;
-            notices.Add(new(target.ToUniversalTime(), estimated));
+            using var status = JsonDocument.Parse(await http.GetByteArrayAsync("status", token));
+            if (!status.RootElement.TryGetProperty("revision", out var value) ||
+                string.IsNullOrWhiteSpace(revision = value.GetString()))
+                throw new JsonException("Missing AIHOT revision");
+            if (revision == Snapshot.Revision) return;
         }
+
+        var data = await http.GetByteArrayAsync("recent", token);
+        var next = JsonSerializer.Deserialize(data, ResetJson.Default.ResetSnapshot);
+        var now = DateTimeOffset.UtcNow;
+        if (next == null || string.IsNullOrWhiteSpace(next.Revision) || next.Events == null ||
+            next.HistoryFrom == default || next.HistoryFrom > next.CheckedAt ||
+            next.CheckedAt < now.AddDays(-1) || next.CheckedAt > now.AddMinutes(5) ||
+            next.CheckedAt < Snapshot?.CheckedAt || next.Events.Any(e => e == null ||
+                string.IsNullOrWhiteSpace(e.Id) || string.IsNullOrWhiteSpace(e.Type) ||
+                string.IsNullOrWhiteSpace(e.Url) || e.UpdatedAt == default || e.UpdatedAt > now.AddMinutes(5)))
+            throw new JsonException("Invalid or stale AIHOT snapshot");
+        if (revision != null && revision != next.Revision) return;
+
+        var notices = new List<ResetNotice>();
+        var events = next.Events.OrderByDescending(e => e.UpdatedAt).DistinctBy(e => e.Id);
+        foreach (var group in events.GroupBy(e => (e.Kind, e.Round)))
+        {
+            var latest = group.First();
+            if (group.Key.Kind == "reset_credit")
+            {
+                var credit = group.FirstOrDefault(e => e.Issued);
+                if (credit == null) continue;
+                // Seed the first snapshot silently, including older batches in the same round.
+                var seen = issued.Contains(group.Key.Round) || group.Any(e => issued.Contains(e.Id));
+                issued.Add(group.Key.Round);
+                foreach (var e in group) issued.Add(e.Id);
+                if (!seen && Snapshot != null && credit.UpdatedAt > Snapshot.CheckedAt &&
+                    credit.UpdatedAt >= next.HistoryFrom && credit.UpdatedAt > now.AddDays(-1))
+                    notices.Add(new(null, true, true, now.AddHours(1), credit.Url));
+                continue;
+            }
+
+            if (group.Key.Kind != "direct_reset" || latest.UpdatedAt < next.HistoryFrom ||
+                latest.UpdatedAt <= now.AddDays(-1) ||
+                latest.Presentation?.Phase is not ("announced" or "in_progress" or "mostly") ||
+                group.Any(e => e.Presentation?.Phase == "completed")) continue;
+
+            var target = latest.ConfirmedTime ?? latest.UnconfirmedTime;
+            var expired = latest.Presentation.Expired == true;
+            var validUntil = (latest.UpdatedAt < next.CheckedAt ? latest.UpdatedAt : next.CheckedAt).AddDays(1);
+            if (expired && (target == null || target > now)) validUntil = latest.UpdatedAt.AddHours(1);
+            var notice = new ResetNotice(target, latest.ConfirmedTime == null, false, validUntil, latest.Url, expired);
+            if (notice.Until > now) notices.Add(notice);
+        }
+        Snapshot = next;
+        Notices = notices.ToArray();
     }
 }

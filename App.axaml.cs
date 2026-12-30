@@ -21,6 +21,7 @@ public partial class App : Application
     readonly SessionWatcher sessions = new();
     Task localUpdate = Task.CompletedTask;
     Task resetUpdate = Task.CompletedTask;
+    readonly CodexResets resetFeed = new();
     DateTimeOffset nextResetCheck;
     readonly Dictionary<Reading, UsageWindow> usageWindows = new();
     Reading Codex => readings.Single(r => r.Provider is CodexProvider);
@@ -98,8 +99,10 @@ public partial class App : Application
         nextResetCheck = DateTimeOffset.UtcNow.AddHours(1);
         try
         {
-            Codex.ResetNotices = await ResetNotice.Fetch(stop.Token);
-            Log.Info($"Codex reset notices count={Codex.ResetNotices.Length}", Log.Category.Codex);
+            await resetFeed.Refresh(stop.Token);
+            if (ReferenceEquals(Codex.ResetNotices, resetFeed.Notices)) return;
+            Codex.ResetNotices = resetFeed.Notices;
+            Log.Info($"AIHOT checkedAt={resetFeed.Snapshot?.CheckedAt:O} notices={Codex.ResetNotices.Length}", Log.Category.Codex);
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
         catch (Exception ex)

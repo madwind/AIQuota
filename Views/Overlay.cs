@@ -10,7 +10,7 @@ sealed class Overlay : Window
 {
     readonly StackPanel strip = new() { Width = 184, Spacing = 16 };
     readonly List<(TextBlock Text, long End)> clocks = [];
-    readonly List<(TextBlock Text, DateTimeOffset Until)> announcements = [];
+    readonly List<(TextBlock Text, ResetNotice Notice, string ExpiredText)> announcements = [];
     readonly List<(TextBlock Text, Pool[] Pools, ResetNotice[] Notices)> headers = [];
     public event Action<Reading>? WarmupRequested;
     public event Action<Reading, UsagePeriod>? UsageRequested;
@@ -47,7 +47,8 @@ sealed class Overlay : Window
         }
         foreach (var pool in pools) Consider(VisibleReset(pool));
         foreach (var notice in notices ?? [])
-            if (!notice.IsEstimated) Consider(notice.TargetTime.ToUnixTimeSeconds());
+            if (!notice.IsEstimated && !notice.Expired && notice.Until.ToUnixTimeSeconds() > now)
+                Consider(notice.TargetTime?.ToUnixTimeSeconds());
         return next;
     }
 
@@ -66,14 +67,20 @@ sealed class Overlay : Window
             {
                 foreach (var notice in notices)
                 {
-                    var local = notice.TargetTime.ToLocalTime();
+                    var local = notice.TargetTime?.ToLocalTime();
                     var suffix = notice.IsEstimated ? T(" (unconfirmed)") : "";
                     var fontSize = notice.IsEstimated && Language == English ? 10 : 11;
-                    var row = Label($"{T("Global reset")} · {local:MM-dd HH:mm}{suffix}", fontSize, .85);
+                    var message = notice.Credit ? T("Reset credit rollout reported") :
+                        local == null ? T("Global reset · Time pending") :
+                        $"{T("Global reset")} · {local:MM-dd HH:mm}{suffix}";
+                    var row = Label(message, fontSize, .85);
                     row.TextWrapping = TextWrapping.NoWrap;
-                    var detail = notice.IsEstimated ? T("Watch expires") : T("Scheduled time or deadline");
-                    ToolTip.SetTip(row, $"{detail} · {local:yyyy-MM-dd HH:mm:ss zzz}\nData from GPT Resets · https://gpt-resets.com/");
-                    announcements.Add((row, notice.TargetTime));
+                    var expiredText = local == null ? $"{T("Global reset")} · {T("Expired")}" :
+                        $"{T("Global reset")} · {local:MM-dd HH:mm} ({T("Expired")})";
+                    var detail = notice.Credit ? T("Public report only. Check your account for availability.") :
+                        local == null ? T("Global reset") : $"{T("Global reset")} · {local:yyyy-MM-dd HH:mm:ss zzz}";
+                    ToolTip.SetTip(row, $"{detail}\nAIHOT · {notice.Url ?? "https://aihot.news/resets"}");
+                    announcements.Add((row, notice, expiredText));
                     panel.Children.Add(row);
                 }
             }
@@ -204,8 +211,11 @@ sealed class Overlay : Window
     public void Tick()
     {
         var utc = DateTimeOffset.UtcNow;
-        foreach (var row in announcements)
-            row.Text.IsVisible = row.Until > utc;
+        foreach (var (text, notice, expiredText) in announcements)
+        {
+            text.IsVisible = notice.Until > utc;
+            if (notice.Expired || notice.TargetTime <= utc) text.Text = expiredText;
+        }
         long now = utc.ToUnixTimeSeconds();
         foreach (var header in headers)
             header.Text.Text = NextReset(header.Pools, header.Notices, now) is long next ? FormatTime(next - now) : "";

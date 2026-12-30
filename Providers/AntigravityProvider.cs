@@ -16,10 +16,6 @@ sealed class AntigravityProvider : IQuotaProvider, IWarmupProvider
         "Antigravity quota exhausted.",
         Models, DefaultModel);
 
-    // The reset was already recorded by State.Observe. Recheck the switch after model lookup.
-    public WarmupReservation? Reserve(Settings settings, Pool[] pools, long observedAt, bool automatic) =>
-        !automatic || Profile.Read(settings).Enabled ? new() : null;
-
     const string WarmupAgent = """
         ---
         name: aiquota-warmup

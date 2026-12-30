@@ -36,7 +36,23 @@ interface IWarmupProvider
 {
     const string Message = "Reply OK";
     WarmupProfile Profile { get; }
-    WarmupReservation? Reserve(Settings settings, Pool[] pools, long observedAt, bool automatic);
+    bool Pending(Settings settings, Pool[] candidates, long observedAt) =>
+        candidates.Any(p => settings.WarmupDeadlines.GetValueOrDefault(Profile.Key + "/" + p.Id) <= observedAt);
+
+    WarmupReservation? Reserve(Settings settings, Pool[] pools, long observedAt, bool automatic)
+    {
+        if (automatic && (!Profile.Read(settings).Enabled || !Pending(settings, pools, observedAt))) return null;
+        var previous = settings.WarmupDeadlines;
+        var deadlines = new Dictionary<string, long>(previous);
+        foreach (var pool in pools)
+        {
+            var key = Profile.Key + "/" + pool.Id;
+            if (pool.Reset is long end && end > observedAt)
+                deadlines[key] = Math.Max(deadlines.GetValueOrDefault(key), end);
+        }
+        settings.WarmupDeadlines = deadlines;
+        return new(() => settings.WarmupDeadlines = previous);
+    }
     async Task<WarmupOptions> AutomaticOptions(string? model, string? effort, CancellationToken token) =>
         Profile.Select(await Profile.Models(token), model, effort) ?? throw new WarmupSelectionUnavailableException();
     Task<WarmupReply> WarmupAsync(CancellationToken token, WarmupOptions options);

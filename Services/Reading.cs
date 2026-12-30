@@ -12,6 +12,7 @@ sealed class Reading(IQuotaProvider provider, string? historyKey = null)
     public Pool[] DisplayPools => localPools ?? Pools;
     public Dictionary<string, TokenWindow> TokenWindows { get; private set; } = [];
     long observedAt;
+    Pool[] candidates = [];
     public bool IsStale { get; private set; }
     public bool WarmupBlocked => Provider is AntigravityProvider ? Pools.Any(p => p.Remaining <= 0) :
         Provider is CodexProvider && CodexProvider.Exhausted(Pools);
@@ -27,6 +28,7 @@ sealed class Reading(IQuotaProvider provider, string? historyKey = null)
         {
             localPools = null;
             Pools = [];
+            candidates = [];
             TokenWindows = [];
             WarmupHistory = history ?? [];
         }
@@ -34,8 +36,8 @@ sealed class Reading(IQuotaProvider provider, string? historyKey = null)
         if (key != null) settings.SelectAccount(key);
     }
     public bool SuggestWarmup(Settings settings) => NeedsWarmup(settings) && !((IWarmupProvider)Provider).Profile.Read(settings).Enabled;
-    public bool NeedsWarmup(Settings settings) => Provider is CodexProvider && !QuotaUnavailable && !Warming &&
-        CodexProvider.PendingWarmup(settings, Pools, observedAt) != null;
+    public bool NeedsWarmup(Settings settings) => Provider is IWarmupProvider warmup && CanWarmUp &&
+        candidates.Length > 0 && warmup.Pending(settings, candidates, observedAt);
 
     static long NextRefresh(Pool[] pools, long now)
     {
@@ -50,33 +52,32 @@ sealed class Reading(IQuotaProvider provider, string? historyKey = null)
     {
         localPools = null;
         Due = NextRefresh(pools, now);
-        if (Provider is CodexProvider)
+        List<Pool> sliding = [];
+        if (Provider is IWarmupProvider)
         {
             for (var i = 0; i < pools.Length; i++)
             {
-                var pool = pools[i];
-                if (pool.Remaining < 100 || pool.Reset is not long end || end <= now) continue;
-                var previous = Pools.FirstOrDefault(p => p.Id == pool.Id);
+                var pool = pools[i] = pools[i] with { FrozenSeconds = null };
+                if (pool.Remaining != 100 || pool.Reset is not long end || end <= now) continue;
+                var previous = Pools.FirstOrDefault(p => p.Id == pool.Id && p.WindowMinutes == pool.WindowMinutes);
                 var left = end - now;
-                // An unused window slides forward with each query. Allow for CLI latency.
-                if (pool.WindowMinutes is int minutes && minutes > 0
-                    && Math.Abs(left - minutes * 60L) <= 5)
-                    left = minutes * 60L;
-
-                var probe = true;
-                if (previous?.Reset is long prior && prior > now)
+                var elapsed = now - observedAt;
+                // Compare raw deadlines before rounding the displayed duration for CLI latency.
+                var confirmed = false;
+                if (previous is { Remaining: 100, Reset: long prior } && prior > now && elapsed > 0)
                 {
-                    if (previous.FrozenSeconds is long frozen)
-                    {
-                        if (left < frozen - 3) continue;
-                        probe = now - observedAt < 5;
-                    }
-                    else if (Math.Abs(end - prior) <= 3) continue;
+                    if (end == prior) continue;
+                    confirmed = elapsed >= 10 && end > prior && Math.Abs((end - prior) - elapsed) <= 5;
+                    if (confirmed) sliding.Add(pool);
+                    else if (left < prior - observedAt) continue;
                 }
+                if (pool.WindowMinutes is > 0 and int minutes && Math.Abs(left - minutes * 60L) <= 5)
+                    left = minutes * 60L;
                 pools[i] = pool with { FrozenSeconds = left };
-                if (probe) Due = Math.Min(Due, now + 10);
+                if (!confirmed) Due = Math.Min(Due, now + 10);
             }
         }
+        candidates = sliding.ToArray();
         Pools = pools;
         IsStale = false;
         observedAt = now;
@@ -190,7 +191,7 @@ sealed class Reading(IQuotaProvider provider, string? historyKey = null)
     {
         // Both entry points must acquire the slot before changing the reservation or history.
         if (!CanWarmUp || token.IsCancellationRequested) return false;
-        if (options == null && (!warmup.Profile.Read(settings).Enabled || warmup is CodexProvider && !NeedsWarmup(settings))) return false;
+        if (options == null && (!warmup.Profile.Read(settings).Enabled || !NeedsWarmup(settings))) return false;
         if (Interlocked.CompareExchange(ref warming, 1, 0) != 0) return false;
         try
         {
@@ -272,7 +273,7 @@ sealed class Reading(IQuotaProvider provider, string? historyKey = null)
                 CodexProvider.ValidateOptions(options);
             }
             token.ThrowIfCancellationRequested();
-            reservation = warmup.Reserve(settings, Pools, observedAt, automatic);
+            reservation = warmup.Reserve(settings, automatic ? candidates : Pools, observedAt, automatic);
             if (reservation == null)
             {
                 Status = previous;
@@ -383,8 +384,7 @@ sealed class Reading(IQuotaProvider provider, string? historyKey = null)
                 try { WindowsPlatform.Notify(settings, Provider.DisplayName, changed); }
                 catch (Exception ex) { Log.Error($"{Provider.Name} notification", ex); Status = " · Notification failed"; }
             }
-            if (!manualStarted && Provider is IWarmupProvider warmup &&
-                (Provider is CodexProvider || saved && changed.Count > 0))
+            if (!manualStarted && saved && Provider is IWarmupProvider warmup)
                 await SendWarmup(warmup, settings, SaveRun, token);
         }
         catch (Exception ex)
