@@ -63,18 +63,21 @@ sealed class Reading(IQuotaProvider provider, string? historyKey = null)
                 var left = end - now;
                 var elapsed = now - observedAt;
                 // Compare raw deadlines before rounding the displayed duration for CLI latency.
-                var confirmed = false;
-                if (previous is { Remaining: 100, Reset: long prior } && prior > now && elapsed > 0)
+                if (previous is { Remaining: 100, Reset: long prior } && prior > now)
                 {
                     if (end == prior) continue;
-                    confirmed = elapsed >= 10 && end > prior && Math.Abs((end - prior) - elapsed) <= 5;
-                    if (confirmed) sliding.Add(pool);
+                    if (elapsed >= 10 && end > prior && Math.Abs((end - prior) - elapsed) <= 5)
+                        sliding.Add(pool);
                     else if (left < prior - observedAt) continue;
+                }
+                else
+                {
+                    // Only the first full reading in this window schedules a fast recheck.
+                    Due = Math.Min(Due, now + 10);
                 }
                 if (pool.WindowMinutes is > 0 and int minutes && Math.Abs(left - minutes * 60L) <= 5)
                     left = minutes * 60L;
                 pools[i] = pool with { FrozenSeconds = left };
-                if (!confirmed) Due = Math.Min(Due, now + 10);
             }
         }
         candidates = sliding.ToArray();

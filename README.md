@@ -33,6 +33,16 @@ Each active Codex window shows local token usage. The overlay abbreviates counts
 
 The counter reads `sessions` and `archived_sessions` under `CODEX_HOME` (default `~/.codex`) without uploading logs or saving conversations. Counts combine all accounts and exclude other devices, ephemeral sessions and files deleted before import. Windows can overlap. Avoid adding the counts together or converting them directly to quota percentages.
 
+## Warm-up recommendations and automatic requests
+
+Antigravity and Codex have separate automatic warm-up switches, both off by default. When a window qualifies, AIQuota recommends a warm-up if the switch is off and sends a request if it is on. If several windows for the same provider qualify at once, AIQuota sends just one request.
+
+Both providers check each window for a moving reset time. Two consecutive readings at least 10 seconds apart must both show 100% remaining. The reset time must move forward by the interval between readings, within 5 seconds. A fixed reset time means the countdown is already running. AIQuota skips windows with missing reset times.
+
+For example, if two readings 10 seconds apart both show 4 hours until reset, the reset time has moved forward by 10 seconds. This passes the timing check even for a 5-hour Codex window. The 5-hour and weekly quotas can trigger warm-ups independently.
+
+Manual warm-ups skip these timing checks. Both manual and automatic warm-ups require fresh quota data. Codex also verifies the current account. If any quota runs out, both modes pause for that provider.
+
 ## Warm up Antigravity
 
 Click **Local tokens** to see weekly, daily and monthly Antigravity totals. AIQuota reads only step metadata from local `~/.gemini/antigravity-cli/conversations/*.db` files and estimates weeks from the latest weekly reset. Counts span local accounts and include cache reads in input and reasoning in output. Deleted sessions and unrecognized CLI storage formats can leave gaps.
@@ -41,15 +51,11 @@ Choose **Warm Up** beside Antigravity or **Antigravity Warm-Up…** in the tray 
 
 **Automatic (low token usage)** prefers Gemini Helium Low. The temporary agent sets `excludeDefaultComponents: true` to omit default prompt sections and built-in tools, and `inheritCustomizations: false` to exclude inherited customizations. Recent activity shows the total tokens reported by AGY when available. Actual usage varies.
 
-Automatic warm-up is off by default. Both providers compare two readings at 100% for the same window. A fixed reset time means the countdown is running. Only a reset time that moves forward with elapsed time can trigger a recommendation or automatic request. Missing reset times never trigger one. Simultaneous windows share one request.
-
 ## Warm up Codex
 
 Choose **Warm Up** on the panel or **Codex Warm-Up…** in the tray. Leave **Automatic (lightweight)** selected to let AIQuota choose both the model and reasoning effort. You can also set both manually. Changes save immediately.
 
 **Warm Up Now** sends one request. **Each request consumes quota** and may start a new quota window. Check **Recent activity** for the latest 20 attempts for the current account and workspace. The panel becomes interactive when a warm-up is needed or running. Amber means recommended or pending. Green means automatic warm-up is enabled with no pending request.
-
-Automatic warm-up is off by default. When enabled, either the 5-hour or weekly quota can trigger it independently after the shared check confirms a moving reset time and the next reset is within five seconds of a full window away. If both qualify at once, AIQuota sends one request. Both modes require fresh account and quota data and stop if the primary or weekly quota is exhausted.
 
 AIQuota verifies the account and saves a reservation before sending to prevent duplicate automatic requests across restarts. An `OK` reply confirms only that the request succeeded. AIQuota checks quota again about ten seconds later to see whether a new window started.
 
@@ -66,9 +72,9 @@ With `gpt-6-luna` at `low` reasoning effort, one warm-up used **13 tokens** (8 i
 AIQuota checks at startup and when a reset is due. Use **Refresh Now** for an immediate check.
 
 - **Live Codex readings** use the local `sessions` directory. AIQuota batches changes once per second and reads completed `token_count` events incrementally. Recent snapshots matching the active windows can update the displayed percentages. Hover over a changed percentage to see its source. A new deadline or an increase in remaining quota prompts an earlier CLI check. Warm-up and reset notifications rely on CLI readings.
-- **Background checks** run every minute for both services. With multiple known accounts, only local token totals update live.
+- **Background checks** normally run once a minute for both services. When a window first shows 100% remaining with a valid reset time, AIQuota checks again once after about 10 seconds. Staying at 100% triggers no further fast checks, even if the result is inconclusive. Warm-ups still get a separate follow-up check. With multiple known accounts, only local token totals update live.
 
-- **Codex** reads `account/rateLimits/read` from the local CLI app server. At 100%, AIQuota checks again after about ten seconds. It shows a countdown only once the remaining time actually decreases.
+- **Codex** reads `account/rateLimits/read` from the local CLI app server. At 100%, AIQuota shows a countdown only once the remaining time actually decreases.
 - **Antigravity** runs `agy usage --json` and converts each bucket’s `remaining_fraction` to a percentage.
 - **Reset alerts** require an expired deadline followed by a new future deadline from the service. AIQuota groups resets from the same check and saves notification history before alerting.
 

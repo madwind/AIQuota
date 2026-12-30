@@ -741,8 +741,8 @@ static class Checks
         Check(s.Theme == "Dark" && s.Cycles["Codex/" + full[0].Id].Notified == 123);
         Check(!provider.ReserveWarmup(s, full, 1000));
         s.Warmups["codex"] = new(true);
-        Check(!provider.ReserveWarmup(s, full, 1060));
-        Check(!provider.ReserveWarmup(s, full, 990));
+        Check(!provider.ReserveWarmup(s, full, 19000));
+        Check(!provider.ReserveWarmup(s, full, 19001));
         Check(!provider.ReserveWarmup(s, [full[0] with { Remaining = 99.99m }], 1000));
         Check(!provider.ReserveWarmup(s, [full[0] with { Reset = null }], 1000));
         Check(!provider.ReserveWarmup(s, [full[0] with { WindowMinutes = null }], 1000));
@@ -750,7 +750,7 @@ static class Checks
         var active = full[0] with { Remaining = 42 };
         var independent = new Settings { Warmups = { ["codex"] = new(true) }, WarmupUntil = 19000 };
         independent.SelectAccount("A");
-        Check(!provider.ReserveWarmup(independent, [active, weekly], 1006));
+        Check(CodexProvider.PendingWarmup(independent, [active, weekly], 1006)?.WeeklyUntil == 605800);
         Check(!provider.ReserveWarmup(independent, [active with { Remaining = 0 }, weekly], 1000));
         Check(provider.ReserveWarmup(independent, [active, weekly], 1000));
         Check(independent.WarmupUntil == 19000 && independent.WeeklyWarmupUntil == 605800);
@@ -771,6 +771,12 @@ static class Checks
         Check(blocked.WarmupBlocked && !blocked.SuggestWarmup(new()));
         blocked.UseAccount(untouched, "test");
         var current = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var partial = new Reading(provider);
+        partial.UseAccount(new(), "test");
+        partial.UpdatePools([full[0] with { Reset = current + 14400 }], current);
+        Check(!partial.NeedsWarmup(new()) && partial.Due == current + 10);
+        partial.UpdatePools([full[0] with { Reset = current + 14410 }], current + 10);
+        Check(partial.SuggestWarmup(new()) && partial.Due == current + 70);
         blocked.UpdatePools([full[0] with { Reset = current + 18000 }, full[1]], current);
         Check(!blocked.NeedsWarmup(new()));
         blocked.UpdatePools([full[0] with { Reset = current + 18000 }, full[1]], current + 10);
@@ -811,6 +817,15 @@ static class Checks
         agyProvider.Profile.Write(agySettings, new(true));
         var probe = new Reading(agyProvider);
         var quota = agy[0] with { Remaining = 100, Reset = current + 604800 };
+        var jitter = new Reading(agyProvider);
+        jitter.UpdatePools([quota], current);
+        Check(jitter.Due == current + 10);
+        jitter.UpdatePools([quota with { Reset = quota.Reset + 16 }], current + 10);
+        Check(!jitter.NeedsWarmup(agySettings) && jitter.Due == current + 70);
+        jitter.UpdatePools([quota with { Reset = quota.Reset + 90 }], current + 70);
+        Check(!jitter.NeedsWarmup(agySettings) && jitter.Due == current + 130);
+        jitter.UpdatePools([quota with { Reset = quota.Reset + 150 }], current + 130);
+        Check(jitter.NeedsWarmup(agySettings) && jitter.Due == current + 190);
         probe.UpdatePools([quota], current);
         Check(!probe.NeedsWarmup(agySettings));
         probe.UpdatePools([quota], current + 60);

@@ -34,11 +34,9 @@ sealed class CodexProvider : IQuotaProvider, IWarmupProvider
         if (Exhausted(pools)) return null;
         long Deadline(Pool? pool, long reservedUntil)
         {
-            if (reservedUntil > now || pool is not { Remaining: 100, Reset: long end, WindowMinutes: int minutes }
-                || minutes <= 0) return 0;
-            // Allow for second-level timestamps and small clock differences.
-            var expected = now + minutes * 60L;
-            return end >= expected - 5 && end <= expected + 5 ? end : 0;
+            if (reservedUntil > now || pool is not { Remaining: 100, Reset: long end, WindowMinutes: > 0 })
+                return 0;
+            return end > now ? end : 0;
         }
         var primary = Deadline(Primary(pools), settings.WarmupUntil);
         var weekly = Deadline(Weekly(pools), settings.WeeklyWarmupUntil);
