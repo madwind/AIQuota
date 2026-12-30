@@ -57,7 +57,7 @@ sealed class Reading(IQuotaProvider provider, string? historyKey = null)
         {
             for (var i = 0; i < pools.Length; i++)
             {
-                var pool = pools[i] = pools[i] with { FrozenSeconds = null };
+                var pool = pools[i] = pools[i] with { FrozenSeconds = null, ResetPending = false };
                 if (pool.Remaining != 100 || pool.Reset is not long end || end <= now) continue;
                 var previous = Pools.FirstOrDefault(p => p.Id == pool.Id && p.WindowMinutes == pool.WindowMinutes);
                 var left = end - now;
@@ -73,6 +73,7 @@ sealed class Reading(IQuotaProvider provider, string? historyKey = null)
                 else
                 {
                     // Only the first full reading in this window schedules a fast recheck.
+                    pool = pool with { ResetPending = true };
                     Due = Math.Min(Due, now + 10);
                 }
                 if (pool.WindowMinutes is > 0 and int minutes && Math.Abs(left - minutes * 60L) <= 5)
@@ -317,7 +318,7 @@ sealed class Reading(IQuotaProvider provider, string? historyKey = null)
         }
     }
 
-    public async Task Refresh(Settings settings, CancellationToken token)
+    public async Task Refresh(Settings settings, CancellationToken token, Action quotaReady)
     {
         using var scope = new Log.Scope(LogCategory);
         var started = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -330,20 +331,6 @@ sealed class Reading(IQuotaProvider provider, string? historyKey = null)
             try
             {
                 pools = await Task.Run(() => Provider.ReadAsync(token), token);
-                if (Provider is AntigravityProvider agy)
-                {
-                    TokenWindows = [];
-                    var weekly = pools.Where(p => p.WindowMinutes == 10080).ToArray();
-                    if (weekly.Length == 1 && weekly[0].Reset is long end && end > started && end <= started + 604805)
-                    {
-                        try
-                        {
-                            var usage = await Task.Run(() => agy.Tokens.History(end, token).WeeklyTokens(end), token);
-                            TokenWindows[weekly[0].Id] = usage;
-                        }
-                        catch (Exception ex) when (ex is not OperationCanceledException) { Log.Error("AGY local usage", ex); }
-                    }
-                }
                 if (Provider is CodexProvider { AccountKey: string key } && key != account)
                     history = await Task.Run(() => State.Warmups(key), token);
             }
@@ -373,13 +360,28 @@ sealed class Reading(IQuotaProvider provider, string? historyKey = null)
                 return;
             }
             var changed = State.Observe(settings, Provider.Name, pools, started);
-            if (Provider is CodexProvider)
+            Refreshing = true;
+            TokenWindows = [];
+            try
             {
-                Refreshing = true;
-                TokenWindows = [];
-                try { await ReadTokens(settings, token); }
-                finally { Refreshing = false; }
+                quotaReady();
+                if (Provider is CodexProvider)
+                    await ReadTokens(settings, token);
+                if (Provider is AntigravityProvider agy)
+                {
+                    var weekly = pools.Where(p => p.WindowMinutes == 10080).ToArray();
+                    if (weekly.Length == 1 && weekly[0].Reset is long end && end > started && end <= started + 604805)
+                    {
+                        try
+                        {
+                            var usage = await Task.Run(() => agy.Tokens.History(end, token).WeeklyTokens(end), token);
+                            TokenWindows[weekly[0].Id] = usage;
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException) { Log.Error("AGY local usage", ex); }
+                    }
+                }
             }
+            finally { Refreshing = false; }
             var saved = State.Save(settings);
             if (!saved) Status = " · Save failed";
             else if (changed.Count > 0)

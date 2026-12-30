@@ -413,7 +413,7 @@ public partial class App : Application
     async Task Update(Reading reading)
     {
         if (reading == Codex) sessions.Start(Codex.SessionHome);
-        var refresh = reading.Refresh(settings, stop.Token);
+        var refresh = reading.Refresh(settings, stop.Token, RenderOverlay);
         RenderOverlay();
         await refresh;
         if (quitting) return;

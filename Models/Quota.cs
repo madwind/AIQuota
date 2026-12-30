@@ -4,8 +4,9 @@ namespace AIQuota;
 
 record Pool(string Id, string Name, decimal Remaining, long? Reset, int? WindowMinutes = null)
 {
-    // Keep the raw deadline for warm-up even while the displayed duration is stationary.
+    // A first full reading can show its deadline before it is safe to record a cycle.
     public long? FrozenSeconds { get; init; }
+    public bool ResetPending { get; init; }
 
     public string Percent => Remaining switch
     {

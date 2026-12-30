@@ -36,7 +36,7 @@ sealed class Overlay : Window
         new() { Text = value, FontSize = size, Opacity = opacity, VerticalAlignment = VerticalAlignment.Center };
 
     static long? VisibleReset(Pool pool) =>
-        pool.FrozenSeconds == null && pool.Reset is > 0 and <= 253402300799 ? pool.Reset : null;
+        (pool.FrozenSeconds == null || pool.ResetPending) && pool.Reset is > 0 and <= 253402300799 ? pool.Reset : null;
 
     internal static long? NextReset(Pool[] pools, ResetNotice[]? notices = null, long now = 0)
     {
@@ -233,6 +233,6 @@ sealed class Overlay : Window
     };
 
     static string FormatTime(long left) => left <= 0 ? T("Pending") : left >= 86400
-        ? $"{left / 86400}{T("d")} {left / 3600 % 24:00}:{left / 60 % 60:00}"
+        ? $"{left / 86400}{T("d")} {left / 3600 % 24:00}:{left / 60 % 60:00}:{left % 60:00}"
         : $"{left / 3600:00}:{left / 60 % 60:00}:{left % 60:00}";
 }

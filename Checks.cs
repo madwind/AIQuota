@@ -197,7 +197,7 @@ static class Checks
                 var header = (DockPanel)title.Parent!;
                 var indicator = header.Children.OfType<TextBlock>().Single(t => t != title);
                 if (reading.Refreshing ? indicator.Text != "Refresh" :
-                    reading == readings[0] ? indicator.Text?.Split(':').Length != 3 : indicator.Text?.Contains('d') != true)
+                    indicator.Text?.Split(':').Length != 3 || (reading == readings[1] && !indicator.Text.Contains('d')))
                     throw new InvalidOperationException("Wrong provider refresh or countdown");
                 header.Measure(Size.Infinity);
                 if (header.DesiredSize.Width > 184)
@@ -713,6 +713,7 @@ static class Checks
         var timer = new Reading(provider);
         timer.UpdatePools([.. full], 1000);
         Check(timer.Pools[0].FrozenSeconds == 18000 && timer.Due == 1010);
+        Check(Overlay.NextReset([timer.Pools[0]]) == 19000);
         Check(timer.Pools[1].FrozenSeconds == null);
         var used = new Reading(provider);
         used.UpdatePools([full[0] with { Remaining = 99.99m }, full[1] with { Remaining = 0 }], 1000);
@@ -722,6 +723,7 @@ static class Checks
         Check(history.Cycles["Codex/" + full[0].Id].Reset == null);
         timer.UpdatePools([full[0] with { Reset = 19009 }, full[1]], 1010);
         Check(timer.Pools[0].FrozenSeconds == 18000 && timer.Pools[1].FrozenSeconds == null);
+        Check(Overlay.NextReset([timer.Pools[0]]) == null);
         Check(timer.Due == 1070);
         timer.UpdatePools([full[0] with { Reset = 19310 }, full[1]], 1310);
         Check(timer.Pools[0].FrozenSeconds == 18000);
@@ -827,12 +829,14 @@ static class Checks
         jitter.UpdatePools([quota with { Reset = quota.Reset + 150 }], current + 130);
         Check(jitter.NeedsWarmup(agySettings) && jitter.Due == current + 190);
         probe.UpdatePools([quota], current);
+        Check(Overlay.NextReset(probe.DisplayPools) == quota.Reset);
         Check(!probe.NeedsWarmup(agySettings));
         probe.UpdatePools([quota], current + 60);
         Check(!probe.NeedsWarmup(agySettings) && probe.Pools[0].FrozenSeconds == null);
         probe.UpdatePools([quota with { Reset = quota.Reset + 120 }], current + 120);
         probe.UpdatePools([quota with { Reset = quota.Reset + 180 }], current + 180);
         Check(probe.NeedsWarmup(agySettings));
+        Check(Overlay.NextReset(probe.DisplayPools) == null);
         var reservation = ((IWarmupProvider)agyProvider).Reserve(agySettings, probe.Pools, current + 180, true);
         Check(reservation != null && !probe.NeedsWarmup(agySettings));
         reservation!.Rollback!();
