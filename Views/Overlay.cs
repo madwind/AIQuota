@@ -10,7 +10,8 @@ sealed class Overlay : Window
 {
     readonly StackPanel strip = new() { Width = 184, Spacing = 16 };
     readonly List<(TextBlock Text, long End)> clocks = [];
-    readonly List<(TextBlock Text, ResetNotice Notice, string ExpiredText)> announcements = [];
+    const string ResetUrl = "https://aihot.news/codex-reset";
+    readonly List<(Button Link, TextBlock Text, ResetNotice Notice, string ExpiredText)> announcements = [];
     readonly List<(TextBlock Text, Pool[] Pools, ResetNotice[] Notices)> headers = [];
     public event Action<Reading>? WarmupRequested;
     public event Action<Reading, UsagePeriod>? UsageRequested;
@@ -76,7 +77,9 @@ sealed class Overlay : Window
                 foreach (var notice in notices)
                 {
                     var local = notice.TargetTime?.ToLocalTime();
-                    var suffix = notice.IsEstimated ? T(" (unconfirmed)") : "";
+                    var suffix = notice.EstimatedStart != null ? T(" (est. start)") :
+                        notice.EstimatedEnd != null ? T(" (est. end)") :
+                        notice.IsEstimated ? T(" (unconfirmed)") : "";
                     var fontSize = notice.IsEstimated && Language == English ? 10 : 11;
                     var message = notice.Credit ? T("Reset credit rollout reported") :
                         local == null ? T("Global reset · Time pending") :
@@ -85,11 +88,19 @@ sealed class Overlay : Window
                     row.TextWrapping = TextWrapping.NoWrap;
                     var expiredText = local == null ? $"{T("Global reset")} · {T("Expired")}" :
                         $"{T("Global reset")} · {local:MM-dd HH:mm} ({T("Expired")})";
-                    var detail = notice.Credit ? T("Public report only. Check your account for availability.") :
-                        local == null ? T("Global reset") : $"{T("Global reset")} · {local:yyyy-MM-dd HH:mm:ss zzz}";
-                    ToolTip.SetTip(row, $"{detail}\nAIHOT · {notice.Url ?? "https://aihot.news/resets"}");
-                    announcements.Add((row, notice, expiredText));
-                    panel.Children.Add(row);
+                    var link = RowButton(row);
+                    ToolTip.SetTip(link, ResetUrl);
+                    link.Click += (_, _) =>
+                    {
+                        try
+                        {
+                            var info = new System.Diagnostics.ProcessStartInfo(ResetUrl) { UseShellExecute = true };
+                            System.Diagnostics.Process.Start(info)?.Dispose();
+                        }
+                        catch (Exception ex) { Log.Error("Open AIHOT", ex); }
+                    };
+                    announcements.Add((link, row, notice, expiredText));
+                    panel.Children.Add(link);
                 }
             }
             if (reading.QuotaStatus.Length > 0)
@@ -207,14 +218,7 @@ sealed class Overlay : Window
             value.HorizontalAlignment = HorizontalAlignment.Right;
             value.FontWeight = FontWeight.SemiBold;
             row.Children.Add(value);
-            var open = new Button
-            {
-                Content = row, Padding = new Thickness(0), MinHeight = 0,
-                HorizontalAlignment = HorizontalAlignment.Stretch,
-                HorizontalContentAlignment = HorizontalAlignment.Stretch,
-                Background = Brushes.Transparent, BorderThickness = new Thickness(0),
-                Cursor = new Avalonia.Input.Cursor(Avalonia.Input.StandardCursorType.Hand)
-            };
+            var open = RowButton(row);
             open.Click += (_, _) => UsageRequested?.Invoke(reading, pool.WindowMinutes == QuotaRules.WeeklyMinutes
                 ? UsagePeriod.Week : UsagePeriod.FiveHours);
             column.Children.Add(open);
@@ -222,13 +226,22 @@ sealed class Overlay : Window
         pools.Children.Add(column);
     }
 
+    static Button RowButton(Control row) => new()
+    {
+        Content = row, Padding = new Thickness(0), MinHeight = 0,
+        HorizontalAlignment = HorizontalAlignment.Stretch,
+        HorizontalContentAlignment = HorizontalAlignment.Stretch,
+        Background = Brushes.Transparent, BorderThickness = new Thickness(0),
+        Cursor = new Avalonia.Input.Cursor(Avalonia.Input.StandardCursorType.Hand)
+    };
+
     public void Tick()
     {
         var utc = DateTimeOffset.UtcNow;
-        foreach (var (text, notice, expiredText) in announcements)
+        foreach (var (link, text, notice, expiredText) in announcements)
         {
-            text.IsVisible = notice.Until > utc;
-            if (notice.Expired || notice.TargetTime <= utc) text.Text = expiredText;
+            link.IsVisible = text.IsVisible = notice.Until > utc;
+            if (notice.Expired || (notice.EstimatedEnd ?? notice.TargetTime) <= utc) text.Text = expiredText;
         }
         long now = utc.ToUnixTimeSeconds();
         foreach (var header in headers)

@@ -5,14 +5,15 @@ using System.Text.Json.Serialization;
 namespace AIQuota;
 
 sealed record ResetNotice(DateTimeOffset? TargetTime, bool IsEstimated, bool Credit = false,
-    DateTimeOffset? ValidUntil = null, string? Url = null, bool Expired = false)
+    DateTimeOffset? ValidUntil = null, bool Expired = false,
+    DateTimeOffset? EstimatedStart = null, DateTimeOffset? EstimatedEnd = null)
 {
     public DateTimeOffset Until
     {
         get
         {
             var limit = ValidUntil ?? DateTimeOffset.MaxValue;
-            return TargetTime is { } t && t < limit.AddHours(-1) ? t.AddHours(1) : limit;
+            return (EstimatedEnd ?? TargetTime) is { } t && t < limit.AddHours(-1) ? t.AddHours(1) : limit;
         }
     }
 }
@@ -106,7 +107,7 @@ sealed class CodexResets
                 foreach (var e in group) issued.Add(e.Id);
                 if (!seen && Snapshot != null && credit.UpdatedAt > Snapshot.CheckedAt &&
                     credit.UpdatedAt >= next.HistoryFrom && credit.UpdatedAt > now.AddDays(-1))
-                    notices.Add(new(null, true, true, now.AddHours(1), credit.Url));
+                    notices.Add(new(null, true, true, now.AddHours(1)));
                 continue;
             }
 
@@ -115,11 +116,14 @@ sealed class CodexResets
                 latest.Presentation?.Phase is not ("announced" or "in_progress" or "mostly") ||
                 group.Any(e => e.Presentation?.Phase == "completed")) continue;
 
-            var target = latest.ConfirmedTime ?? latest.UnconfirmedTime;
+            var schedule = latest.Schedule;
+            var start = schedule?.Precision is "date" or "window" or "approximate" ? schedule.From : null;
+            var end = schedule?.Precision is "date" or "window" or "approximate" or "deadline" ? schedule.Through : null;
+            var target = start ?? end ?? latest.ConfirmedTime ?? latest.UnconfirmedTime;
             var expired = latest.Presentation.Expired == true;
             var validUntil = (latest.UpdatedAt < next.CheckedAt ? latest.UpdatedAt : next.CheckedAt).AddDays(1);
             if (expired && (target == null || target > now)) validUntil = latest.UpdatedAt.AddHours(1);
-            var notice = new ResetNotice(target, latest.ConfirmedTime == null, false, validUntil, latest.Url, expired);
+            var notice = new ResetNotice(target, latest.ConfirmedTime == null, false, validUntil, expired, start, end);
             if (notice.Until > now) notices.Add(notice);
         }
         Snapshot = next;
