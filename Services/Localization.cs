@@ -78,6 +78,7 @@ static class Localization
         ["Refreshing…"] = "刷新中…",
         ["Reset"] = "重置时间",
         ["Global reset"] = "全局重置",
+        ["AIHOT observed"] = "AIHOT 实测到账",
         [" (est. start)"] = "（预计开始）",
         [" (est. end)"] = "（预计结束）",
         ["Expired"] = "已过期",

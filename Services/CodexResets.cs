@@ -6,8 +6,16 @@ namespace AIQuota;
 
 sealed record ResetNotice(DateTimeOffset? TargetTime, bool IsEstimated, bool Credit = false,
     DateTimeOffset? ValidUntil = null, bool Expired = false,
-    DateTimeOffset? EstimatedStart = null, DateTimeOffset? EstimatedEnd = null)
+    DateTimeOffset? EstimatedStart = null, DateTimeOffset? EstimatedEnd = null,
+    ResetObservation? Observed = null)
 {
+    public DateTimeOffset? TimeAt(long now)
+    {
+        if (!IsEstimated) return TargetTime;
+        if (EstimatedStart?.ToUnixTimeSeconds() > now) return EstimatedStart;
+        return EstimatedEnd ?? TargetTime;
+    }
+
     public DateTimeOffset Until
     {
         get
@@ -20,7 +28,7 @@ sealed record ResetNotice(DateTimeOffset? TargetTime, bool IsEstimated, bool Cre
 
 sealed record ResetSchedule(string? Precision, DateTimeOffset? From, DateTimeOffset? Through);
 sealed record ResetObservation(DateTimeOffset? From, DateTimeOffset? Through);
-sealed record ResetReceipt(ResetObservation? Observed);
+sealed record ResetReceipt(ResetObservation? Observed, DateTimeOffset? VerifiedAt);
 sealed record ResetPresentation(string? Phase, bool? Expired, bool? TimeInferred, bool? FormUnclear,
     string? RoundId, ResetReceipt? Receipt);
 
@@ -28,11 +36,6 @@ sealed record ResetEvent(string Id, string Type, DateTimeOffset UpdatedAt, strin
     ResetSchedule? Schedule, ResetPresentation? Presentation)
 {
     public string Round => string.IsNullOrWhiteSpace(Presentation?.RoundId) ? Id : Presentation.RoundId;
-    public string? Kind => Presentation?.FormUnclear == true ? null : Type switch
-    {
-        "direct_reset" or "reset_credit" => Type,
-        _ => null
-    };
     public DateTimeOffset? ConfirmedTime => Schedule?.Precision == "exact" && Presentation?.TimeInferred == false
         ? Schedule.Through ?? Schedule.From : null;
     public DateTimeOffset? UnconfirmedTime => ConfirmedTime != null ? null : Schedule?.Precision switch
@@ -94,12 +97,12 @@ sealed class CodexResets
 
         var notices = new List<ResetNotice>();
         var events = next.Events.OrderByDescending(e => e.UpdatedAt).DistinctBy(e => e.Id);
-        foreach (var group in events.GroupBy(e => (e.Kind, e.Round)))
+        foreach (var group in events.GroupBy(e => (e.Type, e.Round)))
         {
             var latest = group.First();
-            if (group.Key.Kind == "reset_credit")
+            if (group.Key.Type == "reset_credit")
             {
-                var credit = group.FirstOrDefault(e => e.Issued);
+                var credit = group.FirstOrDefault(e => e.Presentation?.FormUnclear != true && e.Issued);
                 if (credit == null) continue;
                 // Seed the first snapshot silently, including older batches in the same round.
                 var seen = issued.Contains(group.Key.Round) || group.Any(e => issued.Contains(e.Id));
@@ -111,17 +114,33 @@ sealed class CodexResets
                 continue;
             }
 
-            if (group.Key.Kind != "direct_reset" || latest.UpdatedAt < next.HistoryFrom ||
-                latest.UpdatedAt <= now.AddDays(-1) ||
+            if (group.Key.Type != "direct_reset" || latest.UpdatedAt < next.HistoryFrom) continue;
+
+            // A receipt can arrive without a schedule, or while the feed still says in_progress.
+            var receipt = group.Select(e => e.Presentation?.Receipt)
+                .FirstOrDefault(r => r?.Observed is { From: not null } or { Through: not null });
+            if (receipt?.Observed is { } observed && (observed.Through ?? observed.From) is { } last &&
+                last <= now && (observed.From == null || observed.From <= last))
+            {
+                var reported = receipt.VerifiedAt is { } verified && verified >= last && verified <= now
+                    ? verified : last;
+                if (reported > now.AddHours(-1))
+                    notices.Add(new(null, false, ValidUntil: reported.AddHours(1), Observed: observed));
+                continue;
+            }
+            if (latest.Presentation?.FormUnclear == true ||
                 latest.Presentation?.Phase is not ("announced" or "in_progress" or "mostly") ||
-                group.Any(e => e.Presentation?.Phase == "completed")) continue;
+                group.Any(e => e.Presentation?.Phase is "received" or "completed")) continue;
 
             var schedule = latest.Schedule;
             var start = schedule?.Precision is "date" or "window" or "approximate" ? schedule.From : null;
             var end = schedule?.Precision is "date" or "window" or "approximate" or "deadline" ? schedule.Through : null;
-            var target = start ?? end ?? latest.ConfirmedTime ?? latest.UnconfirmedTime;
+            var target = latest.ConfirmedTime ?? start ?? end ?? latest.UnconfirmedTime;
             var expired = latest.Presentation.Expired == true;
             var validUntil = (latest.UpdatedAt < next.CheckedAt ? latest.UpdatedAt : next.CheckedAt).AddDays(1);
+            // A full-day window can outlast the usual 24-hour notice lifetime.
+            if (!expired && start < validUntil && end > validUntil)
+                validUntil = end.Value.AddHours(1);
             if (expired && (target == null || target > now)) validUntil = latest.UpdatedAt.AddHours(1);
             var notice = new ResetNotice(target, latest.ConfirmedTime == null, false, validUntil, expired, start, end);
             if (notice.Until > now) notices.Add(notice);

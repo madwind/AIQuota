@@ -96,7 +96,7 @@ public partial class App : Application
 
     async Task RefreshResetNotices()
     {
-        nextResetCheck = DateTimeOffset.UtcNow.AddHours(1);
+        nextResetCheck = DateTimeOffset.UtcNow.AddMinutes(10);
         try
         {
             await resetFeed.Refresh(stop.Token);

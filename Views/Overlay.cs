@@ -11,7 +11,7 @@ sealed class Overlay : Window
     readonly StackPanel strip = new() { Width = 184, Spacing = 16 };
     readonly List<(TextBlock Text, long End)> clocks = [];
     const string ResetUrl = "https://aihot.news/codex-reset";
-    readonly List<(Button Link, TextBlock Text, ResetNotice Notice, string ExpiredText)> announcements = [];
+    readonly List<(Button Link, TextBlock Text, ResetNotice Notice)> announcements = [];
     readonly List<(TextBlock Text, Pool[] Pools, ResetNotice[] Notices)> headers = [];
     public event Action<Reading>? WarmupRequested;
     public event Action<Reading, UsagePeriod>? UsageRequested;
@@ -56,8 +56,9 @@ sealed class Overlay : Window
         foreach (var pool in pools)
             if (FrozenTime(pool) == null) Consider(VisibleReset(pool));
         foreach (var notice in notices ?? [])
-            if (!notice.IsEstimated && !notice.Expired && notice.Until.ToUnixTimeSeconds() > now)
-                Consider(notice.TargetTime?.ToUnixTimeSeconds());
+            if (!notice.Credit && notice.Observed == null && !notice.Expired && notice.Until.ToUnixTimeSeconds() > now &&
+                (!notice.IsEstimated || notice.EstimatedStart != null || notice.EstimatedEnd != null))
+                Consider(notice.TimeAt(now)?.ToUnixTimeSeconds());
         return next;
     }
 
@@ -76,18 +77,9 @@ sealed class Overlay : Window
             {
                 foreach (var notice in notices)
                 {
-                    var local = notice.TargetTime?.ToLocalTime();
-                    var suffix = notice.EstimatedStart != null ? T(" (est. start)") :
-                        notice.EstimatedEnd != null ? T(" (est. end)") :
-                        notice.IsEstimated ? T(" (unconfirmed)") : "";
                     var fontSize = notice.IsEstimated && Language == English ? 10 : 11;
-                    var message = notice.Credit ? T("Reset credit rollout reported") :
-                        local == null ? T("Global reset · Time pending") :
-                        $"{T("Global reset")} · {local:MM-dd HH:mm}{suffix}";
-                    var row = Label(message, fontSize, .85);
+                    var row = Label("", fontSize, .85);
                     row.TextWrapping = TextWrapping.NoWrap;
-                    var expiredText = local == null ? $"{T("Global reset")} · {T("Expired")}" :
-                        $"{T("Global reset")} · {local:MM-dd HH:mm} ({T("Expired")})";
                     var link = RowButton(row);
                     ToolTip.SetTip(link, ResetUrl);
                     link.Click += (_, _) =>
@@ -99,7 +91,7 @@ sealed class Overlay : Window
                         }
                         catch (Exception ex) { Log.Error("Open AIHOT", ex); }
                     };
-                    announcements.Add((link, row, notice, expiredText));
+                    announcements.Add((link, row, notice));
                     panel.Children.Add(link);
                 }
             }
@@ -235,15 +227,37 @@ sealed class Overlay : Window
         Cursor = new Avalonia.Input.Cursor(Avalonia.Input.StandardCursorType.Hand)
     };
 
+    static string NoticeText(ResetNotice notice, long now)
+    {
+        if (notice.Credit) return T("Reset credit rollout reported");
+        if (notice.Observed is { } observed && (observed.From ?? observed.Through) is { } timestamp)
+        {
+            var first = timestamp.ToLocalTime();
+            var last = observed.Through?.ToLocalTime() ?? first;
+            var time = first.ToString("HH:mm");
+            if (first.Date != last.Date) time += $"–{last:MM-dd HH:mm}";
+            else if (first.Hour != last.Hour || first.Minute != last.Minute) time += $"–{last:HH:mm}";
+            return $"{T("AIHOT observed")} · {time}";
+        }
+        var local = notice.TimeAt(now)?.ToLocalTime();
+        if (local == null)
+            return notice.Expired ? $"{T("Global reset")} · {T("Expired")}" : T("Global reset · Time pending");
+        var suffix = notice.Expired || local.Value.ToUnixTimeSeconds() <= now ? $" ({T("Expired")})" :
+            !notice.IsEstimated ? "" :
+            local == notice.EstimatedStart ? T(" (est. start)") :
+            local == notice.EstimatedEnd ? T(" (est. end)") : T(" (unconfirmed)");
+        return $"{T("Global reset")} · {local:MM-dd HH:mm}{suffix}";
+    }
+
     public void Tick()
     {
         var utc = DateTimeOffset.UtcNow;
-        foreach (var (link, text, notice, expiredText) in announcements)
+        long now = utc.ToUnixTimeSeconds();
+        foreach (var (link, text, notice) in announcements)
         {
             link.IsVisible = text.IsVisible = notice.Until > utc;
-            if (notice.Expired || (notice.EstimatedEnd ?? notice.TargetTime) <= utc) text.Text = expiredText;
+            if (link.IsVisible) text.Text = NoticeText(notice, now);
         }
-        long now = utc.ToUnixTimeSeconds();
         foreach (var header in headers)
         {
             var remaining = NextReset(header.Pools, header.Notices, now) - now
