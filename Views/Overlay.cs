@@ -36,7 +36,14 @@ sealed class Overlay : Window
         new() { Text = value, FontSize = size, Opacity = opacity, VerticalAlignment = VerticalAlignment.Center };
 
     static long? VisibleReset(Pool pool) =>
-        (pool.FrozenSeconds == null || pool.ResetPending) && pool.Reset is > 0 and <= 253402300799 ? pool.Reset : null;
+        pool.Reset is > 0 and <= 253402300799 ? pool.Reset : null;
+
+    static long? FrozenTime(Pool pool)
+    {
+        // Reading rounds a full window to its exact duration before the fast recheck.
+        if (pool.ResetPending && pool.FrozenSeconds != pool.WindowMinutes * 60L) return null;
+        return pool.FrozenSeconds;
+    }
 
     internal static long? NextReset(Pool[] pools, ResetNotice[]? notices = null, long now = 0)
     {
@@ -45,7 +52,8 @@ sealed class Overlay : Window
         {
             if (time > now && (next == null || time < next)) next = time;
         }
-        foreach (var pool in pools) Consider(VisibleReset(pool));
+        foreach (var pool in pools)
+            if (FrozenTime(pool) == null) Consider(VisibleReset(pool));
         foreach (var notice in notices ?? [])
             if (!notice.IsEstimated && !notice.Expired && notice.Until.ToUnixTimeSeconds() > now)
                 Consider(notice.TargetTime?.ToUnixTimeSeconds());
@@ -84,9 +92,9 @@ sealed class Overlay : Window
                     panel.Children.Add(row);
                 }
             }
-            if (reading.Status.Length > 0)
+            if (reading.QuotaStatus.Length > 0)
             {
-                var status = Label(TranslateStatus(reading.Status).TrimStart(' ', '·'), 11, .85);
+                var status = Label(TranslateStatus(reading.QuotaStatus).TrimStart(' ', '·'), 11, .85);
                 status.TextWrapping = TextWrapping.Wrap;
                 panel.Children.Add(status);
             }
@@ -154,12 +162,16 @@ sealed class Overlay : Window
         var caption = new DockPanel();
         var date = Label("—", 11, .85);
         var clock = Label("—", 11, .78);
-        if (!reading.IsStale && VisibleReset(pool) is long reset)
+        if (VisibleReset(pool) is long reset)
         {
             var local = DateTimeOffset.FromUnixTimeSeconds(reset).ToLocalTime();
             date.Text = $"{local:MM-dd HH:mm}";
             ToolTip.SetTip(date, $"{T("Reset")} · {local:yyyy-MM-dd HH:mm:ss zzz}");
-            clocks.Add((clock, reset));
+            if (!reading.IsStale)
+            {
+                if (FrozenTime(pool) is long remaining) clock.Text = FormatTime(remaining);
+                else clocks.Add((clock, reset));
+            }
         }
         date.Margin = new Thickness(5, 0, 0, 0);
         DockPanel.SetDock(date, Dock.Right);
@@ -167,7 +179,9 @@ sealed class Overlay : Window
         caption.Children.Add(name);
         column.Children.Add(caption);
         var line = new DockPanel();
-        var percent = Label(pool.Percent, 17);
+        var percent = Label(reading.Provider is AntigravityProvider
+            ? $"{pool.Remaining:F2}%"
+            : pool.Percent, 17);
         if (reading.DisplayPools != reading.Pools && !reading.Pools.Contains(pool))
             ToolTip.SetTip(percent, T("Local Codex snapshot · pending CLI confirmation"));
         percent.FontWeight = FontWeight.SemiBold;
@@ -201,7 +215,7 @@ sealed class Overlay : Window
                 Background = Brushes.Transparent, BorderThickness = new Thickness(0),
                 Cursor = new Avalonia.Input.Cursor(Avalonia.Input.StandardCursorType.Hand)
             };
-            open.Click += (_, _) => UsageRequested?.Invoke(reading, pool.WindowMinutes == 10080
+            open.Click += (_, _) => UsageRequested?.Invoke(reading, pool.WindowMinutes == QuotaRules.WeeklyMinutes
                 ? UsagePeriod.Week : UsagePeriod.FiveHours);
             column.Children.Add(open);
         }
@@ -218,7 +232,11 @@ sealed class Overlay : Window
         }
         long now = utc.ToUnixTimeSeconds();
         foreach (var header in headers)
-            header.Text.Text = NextReset(header.Pools, header.Notices, now) is long next ? FormatTime(next - now) : "";
+        {
+            var remaining = NextReset(header.Pools, header.Notices, now) - now
+                ?? header.Pools.Min(FrozenTime);
+            header.Text.Text = remaining is long seconds ? FormatTime(seconds) : "";
+        }
         foreach (var (text, end) in clocks)
             text.Text = FormatTime(end - now);
     }

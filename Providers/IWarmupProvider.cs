@@ -10,7 +10,11 @@ record WarmupModel(string Id, string[] Efforts)
     public override string ToString() => Id;
 }
 
-readonly record struct WarmupReply(string Text, string? Usage = null, string? Summary = null);
+readonly record struct WarmupReply(string Display, string Stored)
+{
+    public static WarmupReply Exchange(string text, string? usage = null) =>
+        new(WarmupLog.Exchange(text, usage: usage), WarmupLog.Exchange(text, forLog: true, usage: usage));
+}
 
 readonly record struct WarmupPreferences(bool Enabled, string? Model = null, string? Effort = null);
 

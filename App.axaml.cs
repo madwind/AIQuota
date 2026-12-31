@@ -370,8 +370,8 @@ public partial class App : Application
         foreach (var dialog in warmupWindows.Values) dialog.UpdateState();
         string Status(Reading reading)
         {
-            var detail = reading.WarmupProgress is { } progress ? TranslateStatus(progress) :
-                reading.SuggestWarmup(settings) ? T("Warm-up recommended.") : TranslateStatus(reading.Status).TrimStart(' ', '·');
+            var detail = reading.SuggestWarmup(settings) ? T("Warm-up recommended.") :
+                TranslateStatus(reading.QuotaStatus).TrimStart(' ', '·');
             return reading.Provider.DisplayName + (detail.Length == 0 ? "" : " · " + detail);
         }
         tray.ToolTipText = "AIQuota\n" + string.Join("\n", readings.Select(Status));

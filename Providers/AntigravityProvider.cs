@@ -66,7 +66,8 @@ sealed class AntigravityProvider : IQuotaProvider, IWarmupProvider
             async (p, ct) =>
             {
                 using var doc = await JsonDocument.ParseAsync(p.StandardOutput.BaseStream, cancellationToken: ct);
-                return new WarmupReply("", Summary: WarmupResult(doc.RootElement));
+                var summary = WarmupResult(doc.RootElement);
+                return new WarmupReply(summary, summary);
             }, token, WarmupAgent);
 
     internal static string WarmupResult(JsonElement root)
@@ -89,6 +90,19 @@ sealed class AntigravityProvider : IQuotaProvider, IWarmupProvider
             return Parse(doc.RootElement);
         }, token);
 
+    internal static Pool? WeeklyPool(Pool[] pools, long now)
+    {
+        Pool? weekly = null;
+        foreach (var pool in pools)
+        {
+            if (pool.WindowMinutes != QuotaRules.WeeklyMinutes) continue;
+            if (weekly != null) return null;
+            weekly = pool;
+        }
+        return weekly?.Reset is long end && end > now &&
+            end <= now + QuotaRules.WeeklySeconds + QuotaRules.ResetToleranceSeconds ? weekly : null;
+    }
+
     internal static Pool[] Parse(JsonElement root)
     {
         if (root.GetProperty("status").GetString() != "SUCCESS") throw new InvalidDataException();
@@ -104,7 +118,7 @@ sealed class AntigravityProvider : IQuotaProvider, IWarmupProvider
             var weekly = b.TryGetProperty("window", out var window) && window.ValueEquals("weekly");
             var name = weekly ? $"{label} · Weekly" : $"{label} · {b.GetProperty("name")}";
             pools.Add(new($"{groupName}/{b.GetProperty("id")}", name,
-                b.GetProperty("remaining_fraction").GetDecimal() * 100, reset, weekly ? 10080 : null));
+                b.GetProperty("remaining_fraction").GetDecimal() * 100, reset, weekly ? QuotaRules.WeeklyMinutes : null));
         }
         return pools.ToArray();
     }

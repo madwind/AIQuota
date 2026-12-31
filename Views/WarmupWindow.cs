@@ -235,16 +235,17 @@ sealed class WarmupWindow : Window
                 string.Join("\n\n", displayed.Select(Describe));
             history.Offset = default;
         }
-        var warming = reading.Warming;
+        var availability = reading.Availability;
+        var warming = availability == WarmupStatus.Running;
         automatic.IsEnabled = Preferences.Enabled || Choice != null;
         model.IsEnabled = models.Length > 0;
         effort.IsEnabled = model.SelectedIndex > 0;
-        send.IsEnabled = retry ? !warming : reading.CanWarmUp && Choice != null;
+        send.IsEnabled = retry ? !warming : availability == WarmupStatus.Ready && Choice != null;
         plan.IsVisible = !string.IsNullOrEmpty(plan.Text);
         status.Text = warming ? "" : (
-            reading.Status.Contains("Save failed") ? T("Could not save settings.") :
-            reading.WarmupBlocked ? T(profile.ExhaustedMessage) :
-            reading.QuotaUnavailable ? T("Waiting for current account and quota data.") :
+            reading.WarmupSaveFailed ? T("Could not save settings.") :
+            availability == WarmupStatus.Exhausted ? T(profile.ExhaustedMessage) :
+            availability == WarmupStatus.QuotaUnavailable ? T("Waiting for current account and quota data.") :
             reading.SuggestWarmup(settings) ? T("Warm-up recommended.") : "");
         status.IsVisible = status.Text != "";
     }

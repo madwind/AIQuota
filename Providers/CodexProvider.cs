@@ -9,29 +9,20 @@ namespace AIQuota;
 sealed class CodexProvider : IQuotaProvider, IWarmupProvider
 {
     public string? AccountKey { get; private set; }
-    internal static Pool? Primary(Pool[] pools) => pools.FirstOrDefault(p =>
-        p.Id == "codex/primary" || p.Id.StartsWith("codex/primary/", StringComparison.Ordinal));
+    internal static Pool? Primary(Pool[] pools) => CodexPools.Primary(pools);
     public string Name => "Codex";
     public Pool[] CountdownPools(Pool[] pools)
     {
         var windows = pools.Where(p => p.Id.StartsWith("codex/", StringComparison.Ordinal) &&
-            p.WindowMinutes is 300 or 10080).ToArray();
+            p.WindowMinutes is QuotaRules.FiveHoursMinutes or QuotaRules.WeeklyMinutes).ToArray();
         // A short reset alone cannot restore an exhausted weekly quota.
-        var blocked = windows.FirstOrDefault(p => p.WindowMinutes == 10080 && p.Remaining <= 0);
+        var blocked = windows.FirstOrDefault(p => p.WindowMinutes == QuotaRules.WeeklyMinutes && p.Remaining <= 0);
         return blocked == null ? windows : [blocked];
     }
 
-    internal static bool Exhausted(Pool[] pools) => pools.Any(p => p.Remaining <= 0 &&
-        (p.Id is "codex/primary" or "codex/secondary" ||
-         p.Id.StartsWith("codex/primary/", StringComparison.Ordinal) ||
-         p.Id.StartsWith("codex/secondary/", StringComparison.Ordinal)));
-
-    internal static Pool? Weekly(Pool[] pools) => pools.FirstOrDefault(p =>
-        p.Id == "codex/secondary" || p.Id.StartsWith("codex/secondary/", StringComparison.Ordinal));
-
     internal static WarmupState? PendingWarmup(Settings settings, Pool[] pools, long now)
     {
-        if (Exhausted(pools)) return null;
+        if (CodexPools.Exhausted(pools)) return null;
         long Deadline(Pool? pool, long reservedUntil)
         {
             if (reservedUntil > now || pool is not { Remaining: 100, Reset: long end, WindowMinutes: > 0 })
@@ -39,7 +30,7 @@ sealed class CodexProvider : IQuotaProvider, IWarmupProvider
             return end > now ? end : 0;
         }
         var primary = Deadline(Primary(pools), settings.WarmupUntil);
-        var weekly = Deadline(Weekly(pools), settings.WeeklyWarmupUntil);
+        var weekly = Deadline(CodexPools.Weekly(pools), settings.WeeklyWarmupUntil);
         return primary == 0 && weekly == 0 ? null : new(primary, weekly);
     }
 
@@ -76,7 +67,7 @@ sealed class CodexProvider : IQuotaProvider, IWarmupProvider
         var reset = Primary(pools)?.Reset;
         if (reset <= now) reset = null;
         settings.WarmupUntil = Math.Max(previous.WarmupUntil, reset ?? now + 60);
-        if (Weekly(pools)?.Reset is long weekly && weekly > now)
+        if (CodexPools.Weekly(pools)?.Reset is long weekly && weekly > now)
             settings.WeeklyWarmupUntil = Math.Max(previous.WeeklyWarmupUntil, weekly);
         void Extend() => settings.WarmupUntil = Math.Max(settings.WarmupUntil, DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 60);
         return new(() => (settings.WarmupUntil, settings.WeeklyWarmupUntil) = previous, reset == null ? Extend : null);
@@ -157,7 +148,7 @@ sealed class CodexProvider : IQuotaProvider, IWarmupProvider
                 if (turn.GetProperty("id").GetString() != turnId) continue;
                 if (!turn.GetProperty("status").ValueEquals("completed") || string.IsNullOrWhiteSpace(reply))
                     throw new InvalidDataException();
-                return new(reply.Trim(), tokens);
+                return WarmupReply.Exchange(reply.Trim(), tokens);
             }
             if (!data.TryGetProperty("turnId", out var current) || current.GetString() != turnId) continue;
             if (method.ValueEquals("item/completed"))

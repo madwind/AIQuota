@@ -175,8 +175,9 @@ static class Checks
                 enabled ? color != Color.Parse("#087865") : color == Color.Parse("#087865") || color == Color.Parse("#FFAD32"))
                 throw new InvalidOperationException("Incorrect warm-up button color");
             overlay.Tick();
-            if (labels.Count(t => t.Text == "—") != 2)
-                throw new InvalidOperationException("Idle window should hide both times");
+            if (labels.Count(t => t.Text == "05:00:00") != 2 ||
+                !labels.Any(t => t.Text == $"{DateTimeOffset.FromUnixTimeSeconds(now + 17970).ToLocalTime():MM-dd HH:mm}"))
+                throw new InvalidOperationException("Idle window should show the frozen duration and reset time");
             if (labels.Any(t => t.Text == "Auto")) throw new InvalidOperationException("Unexpected Auto badge");
         }
         readings[0].UpdatePools([new("codex/primary/5h", "5h", 50, now + 3600, 300)], now);
@@ -363,6 +364,7 @@ static class Checks
         public int Reservations;
         public bool MissingModel;
         public bool MissingCli;
+        public WarmupReply? Reply;
         public TaskCompletionSource? Gate;
         public Task<Pool[]> ReadAsync(CancellationToken token) => throw new NotSupportedException();
         public WarmupReservation? Reserve(Settings settings, Pool[] pools, long observedAt, bool automatic)
@@ -381,10 +383,11 @@ static class Checks
         {
             if (MissingCli) throw new FileNotFoundException();
             Calls++;
-            if (Gate != null) { await Gate.Task; return new("Different reply"); }
+            if (Reply is { } reply) return reply;
+            if (Gate != null) { await Gate.Task; return WarmupReply.Exchange("Different reply"); }
             return Calls == 1 && options == new WarmupOptions("test-model", "medium") ||
             Calls == 3 && options == new WarmupOptions("automatic-model", "low")
-                ? new WarmupReply("OK") : throw new IOException();
+                ? WarmupReply.Exchange("OK") : throw new IOException();
         }
     }
 
@@ -713,7 +716,7 @@ static class Checks
         var timer = new Reading(provider);
         timer.UpdatePools([.. full], 1000);
         Check(timer.Pools[0].FrozenSeconds == 18000 && timer.Due == 1010);
-        Check(Overlay.NextReset([timer.Pools[0]]) == 19000);
+        Check(Overlay.NextReset([timer.Pools[0]]) == null);
         Check(timer.Pools[1].FrozenSeconds == null);
         var used = new Reading(provider);
         used.UpdatePools([full[0] with { Remaining = 99.99m }, full[1] with { Remaining = 0 }], 1000);
@@ -829,7 +832,7 @@ static class Checks
         jitter.UpdatePools([quota with { Reset = quota.Reset + 150 }], current + 130);
         Check(jitter.NeedsWarmup(agySettings) && jitter.Due == current + 190);
         probe.UpdatePools([quota], current);
-        Check(Overlay.NextReset(probe.DisplayPools) == quota.Reset);
+        Check(Overlay.NextReset(probe.DisplayPools) == null);
         Check(!probe.NeedsWarmup(agySettings));
         probe.UpdatePools([quota], current + 60);
         Check(!probe.NeedsWarmup(agySettings) && probe.Pools[0].FrozenSeconds == null);
@@ -856,6 +859,11 @@ static class Checks
             Check(agyReading.CanWarmUp && agyReading.WarmupHistory.Single() == saved[1]);
             Check(agySettings.WarmupUntil == 123 && agySettings.WeeklyWarmupUntil == 456);
         }
+        const string summary = "Warm-up complete · 411 tokens · Input · 400";
+        var quotaStatus = agyReading.QuotaStatus;
+        var simulated = new TestProvider { Reply = new(summary, summary) };
+        Check(await agyReading.SendWarmup(simulated, agySettings, (_, _) => true, default, new("gemini-helium", "low")));
+        Check(agyReading.QuotaStatus == quotaStatus && agyReading.WarmupHistory[0].Result == summary);
         var fake = new TestProvider();
         var reading = new Reading(fake);
         var manual = new Settings();
@@ -889,6 +897,7 @@ static class Checks
         errors.MissingModel = false;
         await attempts.WarmUpNow(retry, default, (_, _) => false, choice);
         Check(errors.Calls == 0 && retry.WarmupUntil == 0 && attempts.WarmupHistory[0].Result == "Skipped · Save failed");
+        Check(attempts.WarmupSaveFailed && attempts.QuotaStatus == " · Loading");
         errors.MissingCli = true;
         Check(!await attempts.SendWarmup(errors, retry, (_, _) => true, default));
         Check(errors.Reservations == 1 && retry.WarmupUntil == 0 && errors.Calls == 0);
@@ -897,7 +906,7 @@ static class Checks
         Check(retry.WarmupUntil == start + 25 && errors.Calls == 1);
         attempts.UpdatePools([full[0] with { Reset = start + 25, Remaining = 99 }], start + 10);
         Check(attempts.WarmupHistory[0].Result == WarmupLog.Exchange("OK"));
-        Check(!attempts.Status.Contains("Sent"));
+        Check(!attempts.WarmupSaveFailed && attempts.QuotaStatus == " · Loading");
         errors.Gate = new();
         errors.Gate.SetResult();
         attempts.UpdatePools([full[0] with { Reset = start + 18000 }], start);
@@ -912,7 +921,7 @@ static class Checks
         var concurrent = new Reading(gated) { Refreshing = true };
         var preferences = new Settings();
         var firstRun = concurrent.WarmUpNow(preferences, default, (_, _) => true, choice);
-        Check(concurrent.Warming && !firstRun.IsCompleted);
+        Check(concurrent.Warming && !firstRun.IsCompleted && concurrent.QuotaStatus == " · Loading");
         var pendingRun = concurrent.WarmupHistory.Single();
         Check(pendingRun.Result == "Sending…" && pendingRun.Options == choice);
         var duplicateRun = concurrent.WarmUpNow(preferences, default, (_, _) => true, choice);
@@ -952,7 +961,7 @@ static class Checks
             {"method":"item/completed","params":{"threadId":"t","turnId":"2","item":{"type":"agentMessage","text":"wrong"}}}
             {"method":"turn/completed","params":{"threadId":"t","turn":{"id":"1","status":"completed"}}}
             """);
-        Check(await CodexProvider.ReadWarmup(events, "t", "1", default) == new WarmupReply("OK"));
+        Check(await CodexProvider.ReadWarmup(events, "t", "1", default) == WarmupReply.Exchange("OK"));
         using var metered = new StringReader("""
             {"method":"thread/tokenUsage/updated","params":{"threadId":"t","turnId":"1","tokenUsage":{"last":{"totalTokens":20}}}}
             {"method":"thread/tokenUsage/updated","params":{"threadId":"t","turnId":"1","tokenUsage":{"total":{"totalTokens":42,"inputTokens":38,"cachedInputTokens":10,"outputTokens":4,"reasoningOutputTokens":2},"last":{"totalTokens":22}}}}
@@ -961,7 +970,7 @@ static class Checks
             {"method":"turn/completed","params":{"threadId":"t","turn":{"id":"1","status":"completed"}}}
             """);
         var measured = await CodexProvider.ReadWarmup(metered, "t", "1", default);
-        Check(WarmupLog.Exchange(measured.Text, true, measured.Usage) ==
+        Check(measured.Stored ==
             "42 tokens · Input · 38 · Cached · 10 · Output · 4 · Reasoning · 2 · Prompt: Reply OK · Reply: (not stored)");
         using var failedTurn = new StringReader("""
             {"method":"item/completed","params":{"threadId":"t","turnId":"1","item":{"type":"agentMessage","text":"OK"}}}
@@ -972,7 +981,7 @@ static class Checks
         await reading.WarmUpNow(manual, default, (state, _) => state.WarmupUntil > start, choice);
         Check(fake.Calls == 1 && !manual.Warmups["codex"].Enabled && reading.WarmupHistory.Single().Options == choice && reading.Due >= start + 10);
         await reading.WarmUpNow(manual, default, (_, _) => true, choice);
-        Check(fake.Calls == 2 && reading.Status == " · Unconfirmed");
+        Check(fake.Calls == 2 && reading.QuotaStatus == " · Loading" && reading.WarmupHistory[0].Result == "Unconfirmed");
         manual.Warmups["codex"] = manual.Warmups["codex"] with { Enabled = true };
         reading.UpdatePools([full[0] with { Reset = start + 17990 }], start - 10);
         reading.UpdatePools([full[0] with { Reset = start + 18000 }], start);

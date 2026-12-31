@@ -16,7 +16,7 @@ AIQuota loads [AIHOT reset events](https://aihot.news/resets) at startup and che
 
 - **Show or hide** the panel by clicking the tray icon. Right-click for **Refresh Now**, **Theme**, **Run at Startup**, notification options and **Exit**.
 - **Move the panel** by holding the pointer still over its location for 0.8 seconds. The panel hides so clicks pass through, then stays opaque and interactive until the pointer leaves. It returns to its usual translucency on exit and restarts the timer on re-entry. It snaps to screen edges and remembers its position.
-- **Read the quota** as a percentage remaining. Hover over a reset date for seconds and the time zone, or a provider name for the next check. A dash means no active deadline is available. If a check fails, the panel marks previous readings as stale and hides their timers.
+- **Read the quota** as a percentage remaining. Hover over a reset date for seconds and the time zone, or a provider name for the next check. When the reset time moves forward with each check, the panel shows the latest reset time and holds the remaining duration steady between checks. If a check fails, the panel marks previous readings as stale and hides their timers.
 - **Control alerts** with **Quota Reset Notifications** and **Notification Sound** independently. If pop-ups are missing, check Windows notification settings and Do Not Disturb.
 
 ### Local Codex tokens
@@ -74,7 +74,7 @@ AIQuota checks at startup and when a reset is due. Use **Refresh Now** for an im
 - **Live Codex readings** use the local `sessions` directory. AIQuota batches changes once per second and reads completed `token_count` events incrementally. Recent snapshots matching the active windows can update the displayed percentages. Hover over a changed percentage to see its source. A new deadline or an increase in remaining quota prompts an earlier CLI check. Warm-up and reset notifications rely on CLI readings.
 - **Background checks** normally run once a minute for both services. When a window first shows 100% remaining with a valid reset time, AIQuota checks again once after about 10 seconds. Staying at 100% triggers no further fast checks, even if the result is inconclusive. Warm-ups still get a separate follow-up check. With multiple known accounts, only local token totals update live.
 
-- **Codex** reads `account/rateLimits/read` from the local CLI app server. At 100%, AIQuota shows a countdown only once the remaining time actually decreases.
+- **Codex** reads `account/rateLimits/read` from the local CLI app server. At 100%, the timer stops ticking if consecutive checks confirm a sliding reset time.
 - **Antigravity** runs `agy usage --json` and converts each bucket’s `remaining_fraction` to a percentage.
 - **Reset alerts** require an expired deadline followed by a new future deadline from the service. AIQuota groups resets from the same check and saves notification history before alerting.
 

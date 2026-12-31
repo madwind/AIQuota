@@ -25,7 +25,7 @@ record UsageRow(DateTime Start, DateTime? End, TokenCounts Tokens, decimal? Used
 // Events and snapshots are ordered by UTC time. Only calendar summaries use local dates.
 sealed class UsageHistory(UsageEvent[] events, LocalSnapshot[] snapshots, TrackedWindow[]? tracked = null, long? agyWeeklyEnd = null)
 {
-    const long Week = 7 * 86400;
+    const long Week = QuotaRules.WeeklySeconds;
 
     public TokenWindow WeeklyTokens(long end)
     {
@@ -58,21 +58,21 @@ sealed class UsageHistory(UsageEvent[] events, LocalSnapshot[] snapshots, Tracke
                 .OrderByDescending(g => g.Key)
                 .Select(g => new UsageRow(LocalTime(g.Key - Week), LocalTime(g.Key),
                     g.Aggregate(default(TokenCounts), (sum, e) => sum + e.Delta))).ToArray();
-        var minutes = period == UsagePeriod.FiveHours ? 300 : 10080;
+        var minutes = period == UsagePeriod.FiveHours ? QuotaRules.FiveHoursMinutes : QuotaRules.WeeklyMinutes;
         var length = minutes * 60L;
         var recorded = (tracked ?? []).Where(w => w.Minutes == minutes).ToArray();
         // Codex occasionally rounds the same deadline to adjacent seconds.
         var deadlines = new SortedSet<long>();
         long Canonical(long end)
         {
-            var nearby = deadlines.GetViewBetween(end - 5, end + 5);
+            var nearby = deadlines.GetViewBetween(end - QuotaRules.ResetToleranceSeconds, end + QuotaRules.ResetToleranceSeconds);
             if (nearby.Count > 0) return nearby.Min;
             deadlines.Add(end);
             return end;
         }
         var windows = snapshots.Select(s => (Time: s.Time.ToUnixTimeSeconds(),
                 Limit: period == UsagePeriod.FiveHours ? s.Primary : s.Secondary))
-            .Where(s => s.Limit?.Minutes == minutes && s.Limit.Reset <= s.Time + length + 5)
+            .Where(s => s.Limit?.Minutes == minutes && s.Limit.Reset <= s.Time + length + QuotaRules.ResetToleranceSeconds)
             .GroupBy(s => Canonical(s.Limit!.Reset))
             .Select(g => new { Start = g.Key - length, End = g.Key, First = g.First(), Last = g.Last() })
             .OrderBy(w => w.Start).ToArray();
@@ -83,12 +83,12 @@ sealed class UsageHistory(UsageEvent[] events, LocalSnapshot[] snapshots, Tracke
             var window = windows[i];
             // Keep even superseded snapshots in the timeline: their starts can
             // delimit earlier inferred windows that ended before their deadline.
-            if (recorded.Any(p => Math.Abs(p.Deadline - window.End) <= 5 ||
-                window.Start >= p.Start - 5 && window.Start < (p.Closed ?? p.Deadline))) continue;
+            if (recorded.Any(p => QuotaRules.WithinTolerance(p.Deadline, window.End) ||
+                window.Start >= p.Start - QuotaRules.ResetToleranceSeconds && window.Start < (p.Closed ?? p.Deadline))) continue;
             var next = i + 1 < windows.Length ? windows[i + 1] : null;
             // Overlapping windows can also mean an account change. Require a recovery
             // and consecutive, non-interleaved observations before flagging a possible reset.
-            var early = next != null && next.Start < window.End - 5 && next.Start >= window.Last.Time &&
+            var early = next != null && next.Start < window.End - QuotaRules.ResetToleranceSeconds && next.Start >= window.Last.Time &&
                 next.First.Time < window.End && next.First.Limit!.Remaining > window.Last.Limit!.Remaining;
             var end = Math.Min(window.End, next?.Start ?? window.End);
             if (recorded.FirstOrDefault(p => p.Start > window.Start) is { } following)

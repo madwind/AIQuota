@@ -224,8 +224,7 @@ sealed class UsageStore : IDisposable
         Begin();
         foreach (var pool in pools)
         {
-            if (pool.WindowMinutes is not int minutes || minutes <= 0 ||
-                !(pool.Id.StartsWith("codex/primary/") || pool.Id.StartsWith("codex/secondary/"))) continue;
+            if (CodexPools.TrackedMinutes(pool) is not int minutes) continue;
             Execute("INSERT OR REPLACE INTO observations VALUES($0,$1,$2,$3,$4,$5,$6)",
                 account, pool.Id, now, minutes, pool.Reset, pool.Remaining, pool.FrozenSeconds != null);
             var old = Last(account, pool.Id, false);
@@ -236,11 +235,11 @@ sealed class UsageStore : IDisposable
             if (old != null)
             {
                 var rolled = old.Deadline <= now;
-                var early = !rolled && end > old.Deadline + 5 && used < old.Used &&
-                    start >= old.LastSeen - 5 && start < old.Deadline - 5;
+                var early = !rolled && end > old.Deadline + QuotaRules.ResetToleranceSeconds && used < old.Used &&
+                    start >= old.LastSeen - QuotaRules.ResetToleranceSeconds && start < old.Deadline - QuotaRules.ResetToleranceSeconds;
                 if (!rolled && !early)
                 {
-                    if (!idle && Math.Abs(end - old.Deadline) <= 5)
+                    if (!idle && QuotaRules.WithinTolerance(end, old.Deadline))
                         Execute("UPDATE periods SET seen=$0, used=$1 WHERE account=$2 AND pool=$3 AND closed IS NULL",
                             now, used, account, pool.Id);
                     continue;
@@ -250,7 +249,7 @@ sealed class UsageStore : IDisposable
                     close, early, account, pool.Id);
                 start = Math.Max(start, close);
             }
-            if (idle || start > now + 5) continue;
+            if (idle || start > now + QuotaRules.ResetToleranceSeconds) continue;
             Execute("INSERT OR IGNORE INTO periods VALUES($0,$1,$2,$3,$4,$5,$6,NULL,0)",
                 account, pool.Id, minutes, start, end, now, used);
         }

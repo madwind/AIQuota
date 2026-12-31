@@ -51,8 +51,7 @@ sealed class CodexTokens(string? home = null)
             var result = new Dictionary<string, TokenWindow>();
             foreach (var pool in pools)
             {
-                if (pool.WindowMinutes is not int minutes || minutes <= 0 ||
-                    !(pool.Id.StartsWith("codex/primary/") || pool.Id.StartsWith("codex/secondary/"))) continue;
+                if (CodexPools.TrackedMinutes(pool) is not int minutes) continue;
                 var length = minutes * 60L;
                 var archived = account == null ? null : db.Last(account, pool.Id, true);
                 var prior = archived?.Closed ?? previous.GetValueOrDefault(pool.Id);
