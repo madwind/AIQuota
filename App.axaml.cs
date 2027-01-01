@@ -22,6 +22,7 @@ public partial class App : Application
     Task localUpdate = Task.CompletedTask;
     Task resetUpdate = Task.CompletedTask;
     readonly CodexResets resetFeed = new();
+    readonly ResetAlerts resetAlerts = new();
     DateTimeOffset nextResetCheck;
     readonly Dictionary<Reading, UsageWindow> usageWindows = new();
     Reading Codex => readings.Single(r => r.Provider is CodexProvider);
@@ -73,6 +74,7 @@ public partial class App : Application
         timer.Tick += (_, _) =>
         {
             if (window.IsVisible) window.Tick();
+            CheckResetAlerts();
             if (resetUpdate.IsCompleted && DateTimeOffset.UtcNow >= nextResetCheck)
                 resetUpdate = RefreshResetNotices();
             foreach (var (reading, dialog) in warmupWindows)
@@ -110,7 +112,26 @@ public partial class App : Application
             Log.Error("Codex reset feed", ex);
             return;
         }
-        if (!quitting) RenderOverlay();
+        if (!quitting)
+        {
+            CheckResetAlerts();
+            RenderOverlay();
+        }
+    }
+
+    void CheckResetAlerts()
+    {
+        if (quitting || resetFeed.Snapshot == null) return;
+        var now = DateTimeOffset.UtcNow;
+        foreach (var (title, notice) in resetAlerts.Changes(resetFeed.Notices, now))
+        {
+            try
+            {
+                Log.Info($"AIHOT notification {title} round={notice.Round}", Log.Category.Codex);
+                WindowsPlatform.Notify(settings, $"Codex · {T(title)}", Overlay.NoticeText(notice, now.ToUnixTimeSeconds()));
+            }
+            catch (Exception ex) { Log.Error("AIHOT notification", ex); }
+        }
     }
 
     void Toggle()

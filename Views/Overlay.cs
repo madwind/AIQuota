@@ -227,7 +227,7 @@ sealed class Overlay : Window
         Cursor = new Avalonia.Input.Cursor(Avalonia.Input.StandardCursorType.Hand)
     };
 
-    static string NoticeText(ResetNotice notice, long now)
+    internal static string NoticeText(ResetNotice notice, long now)
     {
         if (notice.Credit) return T("Reset credit rollout reported");
         if (notice.Observed is { } observed && (observed.From ?? observed.Through) is { } timestamp)

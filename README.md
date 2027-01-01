@@ -71,12 +71,13 @@ With `gpt-6-luna` at `low` reasoning effort, one warm-up used **13 tokens** (8 i
 
 AIQuota checks at startup and when a reset is due. Use **Refresh Now** for an immediate check.
 
-- **Live Codex readings** use the local `sessions` directory. AIQuota batches changes once per second and reads completed `token_count` events incrementally. Recent snapshots matching the active windows can update the displayed percentages. Hover over a changed percentage to see its source. A new deadline or an increase in remaining quota prompts an earlier CLI check. Warm-up and reset notifications rely on CLI readings.
+- **Live Codex readings** use the local `sessions` directory. AIQuota batches changes once per second and reads completed `token_count` events incrementally. Recent snapshots matching the active windows can update the displayed percentages. Hover over a changed percentage to see its source. A new deadline or an increase in remaining quota prompts an earlier CLI check. Warm-up and personal reset notifications rely on CLI readings.
 - **Background checks** normally run once a minute for both services. When a window first shows 100% remaining with a valid reset time, AIQuota checks again once after about 10 seconds. Staying at 100% triggers no further fast checks, even if the result is inconclusive. Warm-ups still get a separate follow-up check. With multiple known accounts, only local token totals update live.
 
 - **Codex** reads `account/rateLimits/read` from the local CLI app server. At 100%, the timer stops ticking if consecutive checks confirm a sliding reset time.
 - **Antigravity** runs `agy usage --json` and converts each bucket’s `remaining_fraction` to a percentage.
-- **Reset alerts** require an expired deadline followed by a new future deadline from the service. AIQuota groups resets from the same check and saves notification history before alerting.
+- **Global reset alerts** share the personal alert settings. The first successful AIHOT check after startup is silent. New announcements, time changes or confirmations, expired notices, observed resets and public credit rollouts trigger alerts even when the panel is hidden.
+- **Personal reset alerts** require an expired deadline followed by a new future deadline from the service. AIQuota groups resets from the same check and saves notification history before alerting.
 
 ## Preferences and diagnostics
 

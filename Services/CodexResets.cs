@@ -7,7 +7,7 @@ namespace AIQuota;
 sealed record ResetNotice(DateTimeOffset? TargetTime, bool IsEstimated, bool Credit = false,
     DateTimeOffset? ValidUntil = null, bool Expired = false,
     DateTimeOffset? EstimatedStart = null, DateTimeOffset? EstimatedEnd = null,
-    ResetObservation? Observed = null)
+    ResetObservation? Observed = null, string Round = "")
 {
     public DateTimeOffset? TimeAt(long now)
     {
@@ -23,6 +23,43 @@ sealed record ResetNotice(DateTimeOffset? TargetTime, bool IsEstimated, bool Cre
             var limit = ValidUntil ?? DateTimeOffset.MaxValue;
             return (EstimatedEnd ?? TargetTime) is { } t && t < limit.AddHours(-1) ? t.AddHours(1) : limit;
         }
+    }
+}
+
+sealed class ResetAlerts
+{
+    readonly record struct Status(DateTimeOffset? Time, bool Estimated, bool Expired,
+        DateTimeOffset? Start, DateTimeOffset? End, ResetObservation? Observed);
+
+    readonly Dictionary<(string Round, bool Credit), Status> previous = [];
+    bool initialized;
+
+    public IEnumerable<(string Title, ResetNotice Notice)> Changes(ResetNotice[] notices, DateTimeOffset now)
+    {
+        var seconds = now.ToUnixTimeSeconds();
+        foreach (var notice in notices)
+        {
+            if (notice.Until <= now) continue;
+            var key = (notice.Round, notice.Credit);
+            var time = notice.TimeAt(seconds);
+            var status = new Status(time, notice.IsEstimated, notice.Expired || time?.ToUnixTimeSeconds() <= seconds,
+                notice.EstimatedStart, notice.EstimatedEnd, notice.Observed);
+            var known = previous.TryGetValue(key, out var old);
+            if (known && old == status) continue;
+            previous[key] = status;
+            if (!initialized) continue;
+            var title = notice switch
+            {
+                { Credit: true } => "Public reset credit rollout",
+                { Observed: not null } => "Global reset observed",
+                _ when status.Expired => "Global reset notice expired",
+                _ when !known => "Global reset announced",
+                _ when old.Estimated && !status.Estimated => "Global reset time confirmed",
+                _ => "Global reset time updated"
+            };
+            yield return (title, notice);
+        }
+        initialized = true;
     }
 }
 
@@ -110,7 +147,7 @@ sealed class CodexResets
                 foreach (var e in group) issued.Add(e.Id);
                 if (!seen && Snapshot != null && credit.UpdatedAt > Snapshot.CheckedAt &&
                     credit.UpdatedAt >= next.HistoryFrom && credit.UpdatedAt > now.AddDays(-1))
-                    notices.Add(new(null, true, true, now.AddHours(1)));
+                    notices.Add(new(null, true, true, now.AddHours(1), Round: group.Key.Round));
                 continue;
             }
 
@@ -125,7 +162,7 @@ sealed class CodexResets
                 var reported = receipt.VerifiedAt is { } verified && verified >= last && verified <= now
                     ? verified : last;
                 if (reported > now.AddHours(-1))
-                    notices.Add(new(null, false, ValidUntil: reported.AddHours(1), Observed: observed));
+                    notices.Add(new(null, false, ValidUntil: reported.AddHours(1), Observed: observed, Round: group.Key.Round));
                 continue;
             }
             if (latest.Presentation?.FormUnclear == true ||
@@ -142,7 +179,8 @@ sealed class CodexResets
             if (!expired && start < validUntil && end > validUntil)
                 validUntil = end.Value.AddHours(1);
             if (expired && (target == null || target > now)) validUntil = latest.UpdatedAt.AddHours(1);
-            var notice = new ResetNotice(target, latest.ConfirmedTime == null, false, validUntil, expired, start, end);
+            var notice = new ResetNotice(target, latest.ConfirmedTime == null, false, validUntil, expired, start, end,
+                Round: group.Key.Round);
             if (notice.Until > now) notices.Add(notice);
         }
         Snapshot = next;

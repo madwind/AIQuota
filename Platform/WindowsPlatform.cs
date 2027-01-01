@@ -73,15 +73,20 @@ static partial class WindowsPlatform
     public static void Notify(Settings settings, string service, List<Pool> pools)
     {
         Log.Info($"{service} reset notification pools={pools.Count} sound={settings.Sound} toast={settings.Toast}");
+        var details = string.Join("\n", pools.Select(x => $"{PoolName(x)} · {string.Format(T("{0} remaining"), x.Percent)}"));
+        Notify(settings, $"{service} {T("quota reset")}", details);
+    }
+
+    public static void Notify(Settings settings, string title, string details)
+    {
         if (settings.Sound && MessageBeep(0x40) == 0) Log.Info("Notification sound failed");
         if (!settings.Toast) return;
         using var key = Registry.CurrentUser.CreateSubKey(@"Software\Classes\AppUserModelId\" + AppId);
         key.SetValue("DisplayName", "AIQuota");
-        var details = string.Join("\n", pools.Select(x => $"{PoolName(x)} · {string.Format(T("{0} remaining"), x.Percent)}"));
         var doc = new XmlDocument();
         doc.LoadXml($"""
             <toast><visual><binding template="ToastGeneric">
-            <text>{SecurityElement.Escape(service)} {T("quota reset")}</text>
+            <text>{SecurityElement.Escape(title)}</text>
             <text>{SecurityElement.Escape(details)}</text>
             </binding></visual><audio silent="true"/></toast>
             """);

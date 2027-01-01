@@ -49,6 +49,8 @@ static class Checks
         handler.Recent = Snapshot("a", "announced", now.AddMinutes(-1));
         await feed.Refresh(default);
         var initial = feed.Notices;
+        var alerts = new ResetAlerts();
+        check(!alerts.Changes(initial, now).Any(), "silent startup");
         check(initial.Length == 2 && Overlay.NextReset([], initial) == future.ToUnixTimeSeconds(), "exact countdown");
         var events = feed.Snapshot!.Events;
         check(events[0].ConfirmedTime?.Offset == now.Offset && events[0].UnconfirmedTime == null, "offset");
@@ -73,10 +75,27 @@ static class Checks
         handler.Recent = Snapshot("b", "received", now);
         await feed.Refresh(default);
         check(feed.Notices.Count(n => n.Credit) == 1, "public credit");
+        check(alerts.Changes(feed.Notices, now).Single().Title == "Public reset credit rollout", "credit alert");
+        check(!alerts.Changes(feed.Notices, now).Any(), "no repeated credit alert");
         handler.Status = """{"revision":"c"}""";
         handler.Recent = Snapshot("c", "completed", now);
         await feed.Refresh(default);
         check(!feed.Notices.Any(n => n.Credit), "duplicate credit");
+        check(!alerts.Changes(feed.Notices, now).Any(), "silent credit removal");
+
+        var window = new ResetNotice(future, true, EstimatedStart: future, EstimatedEnd: future.AddHours(1), Round: "new");
+        check(alerts.Changes([window], now).Single().Title == "Global reset announced", "announcement alert");
+        check(alerts.Changes([window], future).Single().Title == "Global reset time updated", "window start");
+        var exact = new ResetNotice(future.AddHours(1), false, Round: window.Round);
+        check(alerts.Changes([exact], future).Single().Title == "Global reset time confirmed", "confirmation alert");
+        exact = exact with { TargetTime = future.AddMinutes(10) };
+        check(alerts.Changes([exact], future).Single().Title == "Global reset time updated", "changed deadline");
+        var deadline = exact.TargetTime!.Value;
+        check(alerts.Changes([exact], deadline).Single().Title == "Global reset notice expired", "local expiry");
+        check(!alerts.Changes([exact with { Expired = true }], deadline).Any(), "no duplicate server expiry");
+        var observed = new ResetNotice(null, false, Observed: new(deadline, deadline), Round: window.Round);
+        check(alerts.Changes([observed], deadline).Single().Title == "Global reset observed", "receipt alert");
+        check(!alerts.Changes([observed with { ValidUntil = deadline.AddHours(1) }], deadline).Any(), "same receipt");
     }
 
     public static void CheckOverlay()
