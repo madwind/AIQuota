@@ -14,6 +14,7 @@ AIQuota loads [AIHOT reset events](https://aihot.news/codex-reset) at startup an
 
 ## Use the panel
 
+- **Check for Updates…** in the tray icon’s right-click menu queries GitHub Releases only when selected. Choose **Update and Restart** to download and verify the release, replace the application files and restart AIQuota.
 - **Show or hide** the panel by clicking the tray icon. Right-click for **Refresh Now**, **Theme**, **Run at Startup**, notification options and **Exit**.
 - **Move the panel** by holding the pointer still over its location for 0.8 seconds. The panel hides so clicks pass through, then stays opaque and interactive until the pointer leaves. It returns to its usual translucency on exit and restarts the timer on re-entry. It snaps to screen edges and remembers its position.
 - **Read the quota** as a percentage remaining. Hover over a reset date for seconds and the time zone, or a provider name for the next check. When the reset time moves forward with each check, the panel shows the latest reset time and holds the remaining duration steady between checks. If a check fails, the panel marks previous readings as stale and hides their timers.

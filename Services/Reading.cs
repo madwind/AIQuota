@@ -7,14 +7,16 @@ sealed class Reading
     readonly WarmupRunner runner;
     string? account;
 
-    public Reading(IQuotaProvider provider, string? historyKey = null)
+    public Reading(IQuotaProvider provider, string? historyKey = null, bool cliDetected = true)
     {
         Provider = provider;
+        CliDetected = cliDetected;
         account = historyKey;
         runner = new(quota, historyKey == null ? [] : State.Warmups(historyKey));
     }
 
     public IQuotaProvider Provider { get; }
+    public bool CliDetected { get; private set; }
     public Log.Category LogCategory => Provider is CodexProvider ? Log.Category.Codex : Log.Category.System;
     public Pool[] Pools => quota.Pools;
     readonly CodexTokens tokens = new();
@@ -152,6 +154,7 @@ sealed class Reading
             try
             {
                 pools = await Task.Run(() => Provider.ReadAsync(token), token);
+                CliDetected = true;
                 if (Provider is CodexProvider { AccountKey: string key } && key != account)
                     history = await Task.Run(() => State.Warmups(key), token);
             }
@@ -216,12 +219,13 @@ sealed class Reading
         }
         catch (Exception ex)
         {
-            Log.Error($"{Provider.Name} refresh cancelled={token.IsCancellationRequested}", ex);
+            CliDetected = ex is not CliNotFoundException;
+            if (CliDetected) Log.Error($"{Provider.Name} refresh cancelled={token.IsCancellationRequested}", ex);
             quota.IsStale = true;
             if (runner.ManualRuns == runsAtStart) Due = QuotaTracker.NextRefreshAt(Pools, started);
             QuotaStatus = Pools.Length > 0 ? " · Stale data" : ex switch
             {
-                FileNotFoundException => " · CLI not found",
+                CliNotFoundException => " · CLI not found",
                 OperationCanceledException => " · Timed out",
                 _ => " · Query failed. Check sign-in."
             };

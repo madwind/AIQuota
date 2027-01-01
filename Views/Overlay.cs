@@ -70,6 +70,7 @@ sealed class Overlay : Window
         announcements.Clear();
         foreach (var reading in readings)
         {
+            if (!reading.CliDetected) continue;
             var panel = new StackPanel { Spacing = 6 };
             AddHeader(settings, reading, panel);
             var notices = reading.ResetNotices;
@@ -109,6 +110,7 @@ sealed class Overlay : Window
                 AddPool(pool, reading, pools);
             }
         }
+        if (strip.Children.Count == 0) strip.Children.Add(Label(T("CLI not found"), 11, .85));
         Tick();
     }
 

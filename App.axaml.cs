@@ -13,7 +13,14 @@ public partial class App : Application
 {
     readonly Settings settings = State.Load();
     readonly Reading[] readings;
-    public App() => readings = [new(new CodexProvider()), new(new AntigravityProvider(), AntigravityProvider.HistoryKey)];
+    public App()
+    {
+        readings = [
+            new(new CodexProvider(), cliDetected: Cli.Resolve("codex") != null),
+            new(new AntigravityProvider(), AntigravityProvider.HistoryKey, cliDetected: Cli.Resolve("agy") != null)
+        ];
+    }
+    IEnumerable<Reading> DetectedReadings => readings.Where(r => r.CliDetected);
     readonly CancellationTokenSource stop = new();
     readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromSeconds(1) };
     TrayIcon tray = null!;
@@ -28,6 +35,7 @@ public partial class App : Application
     Reading Codex => readings.Single(r => r.Provider is CodexProvider);
     Overlay window = null!;
     bool quitting;
+    UpdateWindow? updateWindow;
     readonly DispatcherTimer hover = new() { Interval = TimeSpan.FromMilliseconds(40) };
     readonly HoverState visibility = new();
     bool warmupVisible;
@@ -299,7 +307,7 @@ public partial class App : Application
                 settings.Theme == theme, themes);
         menu.Items.Add(new NativeMenuItem(T("Theme")) { Menu = themes });
         menu.Items.Add(new NativeMenuItemSeparator());
-        foreach (var reading in readings)
+        foreach (var reading in DetectedReadings)
             if (reading.Provider is IWarmupProvider warmup)
                 Add(T(warmup.Profile.Title + "…"), () => ShowWarmup(reading));
         Add(T("Quota Reset Notifications"), () => settings.Toast = !settings.Toast, settings.Toast);
@@ -312,10 +320,25 @@ public partial class App : Application
         }, startup);
         menu.Items.Add(new NativeMenuItemSeparator());
         Add(T("Refresh Now"), () => Refresh(true));
-        foreach (var reading in readings)
+        foreach (var reading in DetectedReadings)
             Add(reading.Provider.DisplayName + " " + T("Usage history…"), () => ShowUsage(reading, UsagePeriod.Day));
+        Add(T("Check for Updates…"), ShowUpdates);
         Add(T("Exit"), Exit);
         tray.Menu = menu;
+    }
+
+    void ShowUpdates()
+    {
+        if (quitting) return;
+        if (updateWindow != null)
+        {
+            updateWindow.WindowState = WindowState.Normal;
+            updateWindow.Activate();
+            return;
+        }
+        updateWindow = new UpdateWindow(Exit);
+        updateWindow.Closed += (_, _) => updateWindow = null;
+        updateWindow.Show();
     }
 
     void ChangeLanguage(string language)
@@ -374,7 +397,7 @@ public partial class App : Application
     void RenderOverlay()
     {
         window.RenderData(readings, settings);
-        var pending = readings.Any(r => r.Warming || r.NeedsWarmup(settings));
+        var pending = DetectedReadings.Any(r => r.Warming || r.NeedsWarmup(settings));
         if (pending == warmupVisible || quitting) return;
         warmupVisible = pending;
         if (settings.Hidden)
@@ -395,7 +418,7 @@ public partial class App : Application
                 TranslateStatus(reading.QuotaStatus).TrimStart(' ', '·');
             return reading.Provider.DisplayName + (detail.Length == 0 ? "" : " · " + detail);
         }
-        tray.ToolTipText = "AIQuota\n" + string.Join("\n", readings.Select(Status));
+        tray.ToolTipText = string.Join("\n", DetectedReadings.Select(Status).Prepend("AIQuota"));
     }
 
     bool SaveWarmup(Settings preferences)
@@ -434,10 +457,12 @@ public partial class App : Application
     async Task Update(Reading reading)
     {
         if (reading == Codex) sessions.Start(Codex.SessionHome);
+        var detected = reading.CliDetected;
         var refresh = reading.Refresh(settings, stop.Token, RenderOverlay);
         RenderOverlay();
         await refresh;
         if (quitting) return;
+        if (detected != reading.CliDetected) Menu();
         UpdateWarmupUi();
         RenderOverlay();
         Dispatcher.UIThread.Post(Fit, DispatcherPriority.Background);
@@ -447,6 +472,7 @@ public partial class App : Application
     {
         if (quitting) return;
         quitting = true;
+        updateWindow?.Close();
         timer.Stop();
         hover.Stop();
         foreach (var dialog in warmupWindows.Values.ToArray()) dialog.Close();

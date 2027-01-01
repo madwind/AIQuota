@@ -4,11 +4,12 @@ using System.Text;
 namespace AIQuota;
 
 sealed class WarmupStartException(Exception cause) : Exception("Could not start warm-up process", cause);
+sealed class CliNotFoundException(string name) : FileNotFoundException("CLI not found", name);
 
 static class Cli
 {
     // Resolve native binaries only, including the official npm package. Never invoke a shell.
-    static string Resolve(string name)
+    internal static string? Resolve(string name)
     {
         foreach (var entry in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator))
         {
@@ -21,7 +22,7 @@ static class Cli
             foreach (var sub in new[] { "bin", "codex" })
                 if (File.Exists(exe = Path.Combine(npm, sub, "codex.exe"))) return exe;
         }
-        throw new FileNotFoundException();
+        return null;
     }
 
     public static async Task<Pool[]> Run(string name, string arguments,
@@ -94,7 +95,8 @@ static class Cli
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(TimeSpan.FromSeconds(30));
         var ct = timeout.Token;
-        using var p = new Process { StartInfo = new ProcessStartInfo(Resolve(name), arguments)
+        var executable = Resolve(name) ?? throw new CliNotFoundException(name);
+        using var p = new Process { StartInfo = new ProcessStartInfo(executable, arguments)
         {
             CreateNoWindow = true, UseShellExecute = false, RedirectStandardInput = true,
             RedirectStandardOutput = true, RedirectStandardError = true,

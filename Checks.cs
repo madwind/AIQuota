@@ -26,6 +26,35 @@ static class Checks
         }
     }
 
+    static void CheckAppUpdate(Action<bool, string?> check)
+    {
+        using var buffer = new MemoryStream();
+        using (var zip = new System.IO.Compression.ZipArchive(buffer, System.IO.Compression.ZipArchiveMode.Create, true))
+            foreach (var file in new[] { "AIQuota.exe", "libHarfBuzzSharp.dll", "libSkiaSharp.dll", "e_sqlite3.dll", "extra" })
+            {
+                using var stream = zip.CreateEntry(file).Open();
+                stream.WriteByte(42);
+            }
+        var bytes = buffer.ToArray();
+        var hash = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes));
+        using var json = JsonDocument.Parse($$"""
+            {"tag_name":"v0.3.10","assets":[{"name":"AIQuota-win-x64.zip","digest":"sha256:{{hash}}"}]}
+            """);
+        var release = json.RootElement;
+        check(AppUpdate.Parse(release, new(0, 3, 10)) == null, "same version");
+        check(AppUpdate.Parse(release, new(0, 4, 0)) == null, "no downgrade");
+        var update = AppUpdate.Parse(release, new(0, 3, 9))!;
+        var folder = Directory.CreateTempSubdirectory("AIQuota-update-test-");
+        try
+        {
+            try { update.Extract([0], folder.FullName); throw new InvalidOperationException("Bad digest accepted"); }
+            catch (InvalidDataException ex) when (ex.Message == "Update checksum mismatch") { }
+            update.Extract(bytes, folder.FullName);
+            check(folder.GetFiles().Length == 4 && !File.Exists(Path.Combine(folder.FullName, "extra")), "package files");
+        }
+        finally { folder.Delete(true); }
+    }
+
     static async Task CheckResetFeed(Action<bool, string?> check)
     {
         var now = DateTimeOffset.UtcNow.ToOffset(TimeSpan.FromHours(8));
@@ -123,6 +152,20 @@ static class Checks
         agyUsage.Close();
         var overlay = new Overlay();
         Reading[] readings = [new(new CodexProvider()), new(new AntigravityProvider())];
+        var missingCodex = new Reading(new CodexProvider(), cliDetected: false);
+        var missingAgy = new Reading(new AntigravityProvider(), cliDetected: false);
+        overlay.RenderData([missingCodex, missingAgy], new Settings());
+        if (overlay.GetLogicalDescendants().OfType<TextBlock>().Single().Text != "CLI not found" ||
+            overlay.GetLogicalDescendants().OfType<Button>().Any())
+            throw new InvalidOperationException("Expected a single missing CLI message");
+        foreach (var visible in readings)
+        {
+            overlay.RenderData([missingCodex, visible, missingAgy], new Settings());
+            var labels = overlay.GetLogicalDescendants().OfType<TextBlock>().Select(t => t.Text).ToArray();
+            if (!labels.Contains(visible.Provider.DisplayName) || labels.Contains("CLI not found") ||
+                overlay.GetLogicalDescendants().OfType<Button>().Count(b => Equals(b.Content, "Warm Up")) != 1)
+                throw new InvalidOperationException("Expected controls only for the detected CLI");
+        }
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         readings[0].UseAccount(new Settings(), "test");
         readings[0].UpdatePools([new("codex/primary/5h", "5h", 100, now + 17960, 300)], now - 40);
@@ -385,7 +428,11 @@ static class Checks
         public bool MissingCli;
         public WarmupReply? Reply;
         public TaskCompletionSource? Gate;
-        public Task<Pool[]> ReadAsync(CancellationToken token) => throw new NotSupportedException();
+        public Task<Pool[]> ReadAsync(CancellationToken token)
+        {
+            if (MissingCli) throw new CliNotFoundException("test");
+            throw new NotSupportedException();
+        }
         public WarmupReservation? Reserve(Settings settings, Pool[] pools, long observedAt, bool automatic)
         {
             if (!automatic) return CodexProvider.ReserveManual(settings, pools);
@@ -422,7 +469,15 @@ static class Checks
             catch (InvalidDataException) { return true; }
             return false;
         }
+        CheckAppUpdate(Check);
         await CheckResetFeed(Check);
+        var providerProbe = new TestProvider { MissingCli = true };
+        var detection = new Reading(providerProbe);
+        await detection.Refresh(new Settings(), default, () => { });
+        Check(!detection.CliDetected);
+        providerProbe.MissingCli = false;
+        await detection.Refresh(new Settings(), default, () => { });
+        Check(detection.CliDetected && detection.QuotaStatus.Contains("Query failed"));
         var folder = Directory.CreateTempSubdirectory("AIQuota-check-");
         var sessions = folder.CreateSubdirectory("sessions");
         var sessionFile = Path.Combine(sessions.FullName, "test.jsonl");
