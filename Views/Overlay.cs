@@ -16,9 +16,10 @@ sealed class Overlay : Window
     readonly List<(TextBlock Text, Reading Reading, Pool[] Pools)> headers = [];
     readonly Dictionary<Reading, (string? Account, long? End, long? Frozen)> countdowns = [];
     static readonly IBrush RefreshLight = Brush.Parse("#007568"), RefreshDark = Brush.Parse("#54E3CD");
-    static readonly IBrush WarmLight = Brush.Parse("#A14A00"), WarmDark = Brush.Parse("#FFC466");
-    static readonly IBrush DarkInk = Brush.Parse("#132022");
-    readonly List<(TextBlock Text, bool Warming)> activeClocks = [];
+    static readonly IBrush Pending = Brush.Parse("#FFAD32"), Automatic = Brush.Parse("#087865");
+    static readonly IBrush Warming = Brush.Parse("#4285E4"), WarmingDim = Brush.Parse("#2863B8");
+    readonly List<Button> warmingButtons = [];
+    readonly List<TextBlock> refreshingClocks = [];
     public event Action<Reading>? WarmupRequested;
     public event Action<Reading, UsagePeriod>? UsageRequested;
 
@@ -73,6 +74,7 @@ sealed class Overlay : Window
         strip.Children.Clear();
         clocks.Clear();
         headers.Clear();
+        warmingButtons.Clear();
         announcements.Clear();
         foreach (var reading in readings)
         {
@@ -141,16 +143,22 @@ sealed class Overlay : Window
             };
             var tip = T("Automatic warm-up is off. Open warm-up settings.");
             var enabled = warmup.Profile.Read(settings).Enabled;
-            if (reading.NeedsWarmup(settings))
+            if (reading.Warming)
             {
-                button.Background = new SolidColorBrush(Color.Parse("#FFAD32"));
+                warmingButtons.Add(button);
+                button.Foreground = Brushes.White;
+                tip = T("Warming up…");
+            }
+            else if (reading.NeedsWarmup(settings))
+            {
+                button.Background = Pending;
                 button.Foreground = new SolidColorBrush(Color.Parse("#321B00"));
                 tip = enabled ? T("Warm-up pending. Automatic warm-up is on.") :
                     T("Warm-up recommended. Open settings to review and send.");
             }
             else if (enabled)
             {
-                button.Background = new SolidColorBrush(Color.Parse("#087865"));
+                button.Background = Automatic;
                 button.Foreground = Brushes.White;
                 tip = T("Automatic warm-up is on. Open warm-up settings.");
             }
@@ -161,9 +169,7 @@ sealed class Overlay : Window
         }
         header.Children.Add(title);
         var indicator = Label("", 11);
-        indicator.HorizontalAlignment = HorizontalAlignment.Left;
-        indicator.Margin = new Thickness(3, 0, 0, 0);
-        indicator.Padding = new Thickness(2, 0);
+        indicator.Margin = new Thickness(5, 0, 0, 0);
         header.Children.Add(indicator);
         headers.Add((indicator, reading, reading.Provider.CountdownPools(reading.DisplayPools)));
         panel.Children.Add(header);
@@ -266,15 +272,16 @@ sealed class Overlay : Window
 
     internal void Pulse(long milliseconds)
     {
-        if (activeClocks.Count == 0) return;
-        var filled = milliseconds / 400 % 2 == 0;
+        if (refreshingClocks.Count == 0 && warmingButtons.Count == 0) return;
+        var bright = milliseconds / 400 % 2 == 0;
         var dark = ActualThemeVariant == ThemeVariant.Dark;
-        foreach (var (text, warming) in activeClocks)
+        foreach (var text in refreshingClocks)
         {
-            var accent = warming ? (dark ? WarmDark : WarmLight) : (dark ? RefreshDark : RefreshLight);
-            text.Background = filled ? accent : null;
-            text.Foreground = filled ? (dark ? DarkInk : Brushes.White) : accent;
+            text.Foreground = dark ? RefreshDark : RefreshLight;
+            text.Opacity = bright ? 1 : .45;
         }
+        foreach (var button in warmingButtons)
+            button.Background = bright ? Warming : WarmingDim;
     }
 
     internal void Tick(DateTimeOffset utc)
@@ -285,7 +292,7 @@ sealed class Overlay : Window
             link.IsVisible = text.IsVisible = notice.Until > utc;
             if (link.IsVisible) text.Text = NoticeText(notice, now);
         }
-        activeClocks.Clear();
+        refreshingClocks.Clear();
         foreach (var (text, reading, pools) in headers)
         {
             // Keep the same deadline across redraws, including the token scan after quota arrives.
@@ -300,9 +307,9 @@ sealed class Overlay : Window
             if (remaining is long seconds)
             {
                 text.Text = seconds <= 0 ? "00:00:00" : FormatTime(seconds);
-                if (reading.Busy) activeClocks.Add((text, reading.Warming));
             }
-            else text.Text = reading.Warming ? T("Warming up…") : reading.Refreshing ? T("Refresh") : "";
+            else text.Text = reading.Refreshing ? T("Refresh") : "";
+            if (reading.Refreshing) refreshingClocks.Add(text);
         }
         Pulse(Environment.TickCount64);
         foreach (var (text, end) in clocks)

@@ -183,10 +183,12 @@ static class Checks
         {
             overlay.RequestedThemeVariant = theme;
             overlay.Pulse(0);
-            if ((Countdown().Background as ISolidColorBrush)?.Color != Color.Parse(color))
+            if (Countdown().Background != null || Countdown().Opacity != 1 ||
+                (Countdown().Foreground as ISolidColorBrush)?.Color != Color.Parse(color))
                 throw new InvalidOperationException("Missing refresh highlight");
             overlay.Pulse(400);
-            if (Countdown().Background != null || (Countdown().Foreground as ISolidColorBrush)?.Color != Color.Parse(color))
+            if (Countdown().Background != null || Countdown().Opacity >= .5 ||
+                (Countdown().Foreground as ISolidColorBrush)?.Color != Color.Parse(color))
                 throw new InvalidOperationException("Missing refresh text phase");
         }
         overlay.RequestedThemeVariant = ThemeVariant.Light;
@@ -194,7 +196,7 @@ static class Checks
         overlay.RenderData([rollover], new Settings());
         overlay.Tick(DateTimeOffset.FromUnixTimeSeconds(now + 60));
         overlay.Pulse(800);
-        if (Countdown().Text != "00:00:00" || Countdown().Background == null)
+        if (Countdown().Text != "00:00:00" || Countdown().Background != null)
             throw new InvalidOperationException("Refresh switched to weekly or stopped blinking");
         rollover.Refreshing = false;
         overlay.RenderData([rollover], new Settings());
@@ -214,7 +216,7 @@ static class Checks
         buttons[1].RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
         if (requested != readings[1]) throw new InvalidOperationException("Wrong warm-up provider");
         overlay.Pulse(0);
-        if (Countdown().Text != "05:00:00" || Countdown().Background == null)
+        if (Countdown().Text != "05:00:00" || Countdown().Background != null)
             throw new InvalidOperationException("Expected frozen countdown while refreshing");
         Localization.Language = Localization.Chinese;
         var target = DateTimeOffset.UtcNow.AddHours(1);
@@ -294,8 +296,8 @@ static class Checks
                 var title = overlay.GetLogicalDescendants().OfType<TextBlock>().Single(t => t.Text == reading.Provider.DisplayName);
                 var header = (DockPanel)title.Parent!;
                 var indicator = header.Children.OfType<TextBlock>().Single(t => t != title);
-                overlay.Pulse(0);
-                if (reading.Refreshing != (indicator.Background != null) ||
+                overlay.Pulse(400);
+                if (indicator.Background != null || reading.Refreshing != (indicator.Opacity < 1) ||
                     indicator.Text?.Split(':').Length != 3 || (reading == readings[1] && !indicator.Text.Contains('d')))
                     throw new InvalidOperationException("Wrong provider refresh or countdown");
                 header.Measure(Size.Infinity);
@@ -424,8 +426,19 @@ static class Checks
             dialog.UpdateState();
             overlay.RenderData([readings[0]], prefs);
             overlay.Pulse(0);
-            countdownValid &= readings[0].Warming == ((Countdown().Background as ISolidColorBrush)?.Color == Color.Parse("#A14A00")) &&
-                Countdown().Text == "05:00:00";
+            var button = overlay.GetLogicalDescendants().OfType<Button>().Single(b => Equals(b.Content, "Warm Up"));
+            var foreground = Countdown().Foreground;
+            var background = button.Background;
+            var ink = button.Foreground;
+            var idleColor = readings[0].NeedsWarmup(prefs) ? "#FFAD32" : "#087865";
+            countdownValid &= (background as ISolidColorBrush)?.Color ==
+                Color.Parse(readings[0].Warming ? "#4285E4" : idleColor);
+            overlay.Pulse(400);
+            countdownValid &= (button.Background as ISolidColorBrush)?.Color ==
+                Color.Parse(readings[0].Warming ? "#2863B8" : idleColor) &&
+                button.Foreground == ink &&
+                Countdown().Text == "05:00:00" && Countdown().Background == null &&
+                Countdown().Opacity == 1 && Countdown().Foreground == foreground;
             if (readings[0].Warming)
                 locked = !send.IsEnabled && selectors.All(s => s.IsEnabled) &&
                     controls.OfType<ToggleSwitch>().Single().IsEnabled &&
