@@ -61,7 +61,11 @@ public partial class App : Application
                 RenderOverlay();
             };
         Win32Properties.AddWndProcHookCallback(window, OnWindowMessage);
-        hover.Tick += (_, _) => UpdateHover();
+        hover.Tick += (_, _) =>
+        {
+            window.Pulse(Environment.TickCount64);
+            UpdateHover();
+        };
         if (settings.X is int x && settings.Y is int y) window.Position = new(x, y);
         window.SizeChanged += (_, _) => Dispatcher.UIThread.Post(Fit, DispatcherPriority.Background);
         RenderOverlay();

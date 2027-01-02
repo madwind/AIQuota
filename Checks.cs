@@ -4,6 +4,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.LogicalTree;
 using Avalonia.Media;
+using Avalonia.Styling;
 
 namespace AIQuota;
 
@@ -178,15 +179,27 @@ static class Checks
         overlay.RenderData([rollover], new Settings());
         overlay.Tick(DateTimeOffset.FromUnixTimeSeconds(now + 59));
         if (Countdown().Text != "00:00:01") throw new InvalidOperationException("Missing short countdown");
-        var opacity = Countdown().Opacity;
+        foreach (var (theme, color) in new[] { (ThemeVariant.Light, "#007568"), (ThemeVariant.Dark, "#54E3CD") })
+        {
+            overlay.RequestedThemeVariant = theme;
+            overlay.Pulse(0);
+            if ((Countdown().Background as ISolidColorBrush)?.Color != Color.Parse(color))
+                throw new InvalidOperationException("Missing refresh highlight");
+            overlay.Pulse(400);
+            if (Countdown().Background != null || (Countdown().Foreground as ISolidColorBrush)?.Color != Color.Parse(color))
+                throw new InvalidOperationException("Missing refresh text phase");
+        }
+        overlay.RequestedThemeVariant = ThemeVariant.Light;
         rollover.UpdatePools([weekly], now + 60);
         overlay.RenderData([rollover], new Settings());
         overlay.Tick(DateTimeOffset.FromUnixTimeSeconds(now + 60));
-        if (Countdown().Text != "00:00:00" || Countdown().Opacity == opacity)
+        overlay.Pulse(800);
+        if (Countdown().Text != "00:00:00" || Countdown().Background == null)
             throw new InvalidOperationException("Refresh switched to weekly or stopped blinking");
         rollover.Refreshing = false;
         overlay.RenderData([rollover], new Settings());
-        if (Countdown().Text?.Contains('d') != true || Countdown().Opacity != 1)
+        overlay.Pulse(800);
+        if (Countdown().Text?.Contains('d') != true || Countdown().Background != null)
             throw new InvalidOperationException("Weekly countdown did not resume");
         readings[0].UseAccount(new Settings(), "test");
         readings[0].UpdatePools([new("codex/primary/5h", "5h", 100, now + 17960, 300)], now - 40);
@@ -200,7 +213,8 @@ static class Checks
             throw new InvalidOperationException("Missing Antigravity controls");
         buttons[1].RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
         if (requested != readings[1]) throw new InvalidOperationException("Wrong warm-up provider");
-        if (Countdown().Text != "05:00:00" || Countdown().Foreground != Brushes.DodgerBlue)
+        overlay.Pulse(0);
+        if (Countdown().Text != "05:00:00" || Countdown().Background == null)
             throw new InvalidOperationException("Expected frozen countdown while refreshing");
         Localization.Language = Localization.Chinese;
         var target = DateTimeOffset.UtcNow.AddHours(1);
@@ -280,7 +294,8 @@ static class Checks
                 var title = overlay.GetLogicalDescendants().OfType<TextBlock>().Single(t => t.Text == reading.Provider.DisplayName);
                 var header = (DockPanel)title.Parent!;
                 var indicator = header.Children.OfType<TextBlock>().Single(t => t != title);
-                if (reading.Refreshing != (indicator.Foreground == Brushes.DodgerBlue) ||
+                overlay.Pulse(0);
+                if (reading.Refreshing != (indicator.Background != null) ||
                     indicator.Text?.Split(':').Length != 3 || (reading == readings[1] && !indicator.Text.Contains('d')))
                     throw new InvalidOperationException("Wrong provider refresh or countdown");
                 header.Measure(Size.Infinity);
@@ -408,7 +423,8 @@ static class Checks
         {
             dialog.UpdateState();
             overlay.RenderData([readings[0]], prefs);
-            countdownValid &= readings[0].Warming == (Countdown().Foreground == Brushes.DarkOrange) &&
+            overlay.Pulse(0);
+            countdownValid &= readings[0].Warming == ((Countdown().Background as ISolidColorBrush)?.Color == Color.Parse("#A14A00")) &&
                 Countdown().Text == "05:00:00";
             if (readings[0].Warming)
                 locked = !send.IsEnabled && selectors.All(s => s.IsEnabled) &&

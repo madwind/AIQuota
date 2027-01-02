@@ -3,6 +3,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Styling;
 
 namespace AIQuota;
 
@@ -14,6 +15,10 @@ sealed class Overlay : Window
     readonly List<(Button Link, TextBlock Text, ResetNotice Notice)> announcements = [];
     readonly List<(TextBlock Text, Reading Reading, Pool[] Pools)> headers = [];
     readonly Dictionary<Reading, (string? Account, long? End, long? Frozen)> countdowns = [];
+    static readonly IBrush RefreshLight = Brush.Parse("#007568"), RefreshDark = Brush.Parse("#54E3CD");
+    static readonly IBrush WarmLight = Brush.Parse("#A14A00"), WarmDark = Brush.Parse("#FFC466");
+    static readonly IBrush DarkInk = Brush.Parse("#132022");
+    readonly List<(TextBlock Text, bool Warming)> activeClocks = [];
     public event Action<Reading>? WarmupRequested;
     public event Action<Reading, UsagePeriod>? UsageRequested;
 
@@ -156,7 +161,9 @@ sealed class Overlay : Window
         }
         header.Children.Add(title);
         var indicator = Label("", 11);
-        indicator.Margin = new Thickness(5, 0, 0, 0);
+        indicator.HorizontalAlignment = HorizontalAlignment.Left;
+        indicator.Margin = new Thickness(3, 0, 0, 0);
+        indicator.Padding = new Thickness(2, 0);
         header.Children.Add(indicator);
         headers.Add((indicator, reading, reading.Provider.CountdownPools(reading.DisplayPools)));
         panel.Children.Add(header);
@@ -257,6 +264,19 @@ sealed class Overlay : Window
 
     public void Tick() => Tick(DateTimeOffset.UtcNow);
 
+    internal void Pulse(long milliseconds)
+    {
+        if (activeClocks.Count == 0) return;
+        var filled = milliseconds / 400 % 2 == 0;
+        var dark = ActualThemeVariant == ThemeVariant.Dark;
+        foreach (var (text, warming) in activeClocks)
+        {
+            var accent = warming ? (dark ? WarmDark : WarmLight) : (dark ? RefreshDark : RefreshLight);
+            text.Background = filled ? accent : null;
+            text.Foreground = filled ? (dark ? DarkInk : Brushes.White) : accent;
+        }
+    }
+
     internal void Tick(DateTimeOffset utc)
     {
         long now = utc.ToUnixTimeSeconds();
@@ -265,6 +285,7 @@ sealed class Overlay : Window
             link.IsVisible = text.IsVisible = notice.Until > utc;
             if (link.IsVisible) text.Text = NoticeText(notice, now);
         }
+        activeClocks.Clear();
         foreach (var (text, reading, pools) in headers)
         {
             // Keep the same deadline across redraws, including the token scan after quota arrives.
@@ -279,14 +300,11 @@ sealed class Overlay : Window
             if (remaining is long seconds)
             {
                 text.Text = seconds <= 0 ? "00:00:00" : FormatTime(seconds);
-                if (reading.Busy)
-                {
-                    text.Foreground = reading.Warming ? Brushes.DarkOrange : Brushes.DodgerBlue;
-                    text.Opacity = now % 2 == 0 ? 1 : .55;
-                }
+                if (reading.Busy) activeClocks.Add((text, reading.Warming));
             }
             else text.Text = reading.Warming ? T("Warming up…") : reading.Refreshing ? T("Refresh") : "";
         }
+        Pulse(Environment.TickCount64);
         foreach (var (text, end) in clocks)
             text.Text = FormatTime(end - now);
     }
