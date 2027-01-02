@@ -81,13 +81,13 @@ public partial class App : Application
         Menu();
         timer.Tick += (_, _) =>
         {
+            Refresh(false);
             if (window.IsVisible) window.Tick();
             CheckResetAlerts();
             if (resetUpdate.IsCompleted && DateTimeOffset.UtcNow >= nextResetCheck)
                 resetUpdate = RefreshResetNotices();
             foreach (var (reading, dialog) in warmupWindows)
                 if (reading.QuotaUnavailable) dialog.UpdateState();
-            Refresh(false);
             if (!Codex.Busy && localUpdate.IsCompleted && sessions.Drain() is { Length: > 0 } files)
                 localUpdate = UpdateLocal(files);
         };

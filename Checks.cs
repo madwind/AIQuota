@@ -167,6 +167,27 @@ static class Checks
                 throw new InvalidOperationException("Expected controls only for the detected CLI");
         }
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var rollover = new Reading(new CodexProvider());
+        TextBlock Countdown() => ((DockPanel)overlay.GetLogicalDescendants().OfType<TextBlock>()
+            .Single(t => t.Text == "Codex").Parent!).Children.OfType<TextBlock>().Last();
+        rollover.Refreshing = true;
+        overlay.RenderData([rollover], new Settings());
+        if (Countdown().Text != "Refresh") throw new InvalidOperationException("Missing initial refresh label");
+        Pool weekly = new("codex/secondary/7d", "7d", 80, now + 400000, 10080);
+        rollover.UpdatePools([new("codex/primary/5h", "5h", 50, now + 60, 300), weekly], now);
+        overlay.RenderData([rollover], new Settings());
+        overlay.Tick(DateTimeOffset.FromUnixTimeSeconds(now + 59));
+        if (Countdown().Text != "00:00:01") throw new InvalidOperationException("Missing short countdown");
+        var opacity = Countdown().Opacity;
+        rollover.UpdatePools([weekly], now + 60);
+        overlay.RenderData([rollover], new Settings());
+        overlay.Tick(DateTimeOffset.FromUnixTimeSeconds(now + 60));
+        if (Countdown().Text != "00:00:00" || Countdown().Opacity == opacity)
+            throw new InvalidOperationException("Refresh switched to weekly or stopped blinking");
+        rollover.Refreshing = false;
+        overlay.RenderData([rollover], new Settings());
+        if (Countdown().Text?.Contains('d') != true || Countdown().Opacity != 1)
+            throw new InvalidOperationException("Weekly countdown did not resume");
         readings[0].UseAccount(new Settings(), "test");
         readings[0].UpdatePools([new("codex/primary/5h", "5h", 100, now + 17960, 300)], now - 40);
         readings[0].UpdatePools([new("codex/primary/5h", "5h", 100, now + 17970, 300)], now - 30);
@@ -179,8 +200,8 @@ static class Checks
             throw new InvalidOperationException("Missing Antigravity controls");
         buttons[1].RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
         if (requested != readings[1]) throw new InvalidOperationException("Wrong warm-up provider");
-        if (overlay.GetLogicalDescendants().OfType<TextBlock>().Count(t => t.Text == "Refresh") != 1)
-            throw new InvalidOperationException("Expected one provider refresh indicator");
+        if (Countdown().Text != "05:00:00" || Countdown().Foreground != Brushes.DodgerBlue)
+            throw new InvalidOperationException("Expected frozen countdown while refreshing");
         Localization.Language = Localization.Chinese;
         var target = DateTimeOffset.UtcNow.AddHours(1);
         readings[0].ResetNotices = [new(target, false), new(target.AddHours(1), true)];
@@ -212,7 +233,7 @@ static class Checks
         if (!watch.IsVisible || watch.TextWrapping != TextWrapping.NoWrap || watch.DesiredSize.Width > 184)
             throw new InvalidOperationException("Incorrect watch expiry display");
         if (!translated.OfType<Button>().Any(b => Equals(b.Content, "预热")) ||
-            !translated.OfType<TextBlock>().Any(t => t.Text == "刷新") ||
+            translated.OfType<TextBlock>().Any(t => t.Text == "刷新") ||
             !translated.OfType<TextBlock>().Any(t => t.Text == "5 小时") ||
             Localization.TranslateStatus(" · Skipped · Save failed") != " · 已跳过 · 保存失败")
             throw new InvalidOperationException("Chinese quota display failed");
@@ -259,7 +280,7 @@ static class Checks
                 var title = overlay.GetLogicalDescendants().OfType<TextBlock>().Single(t => t.Text == reading.Provider.DisplayName);
                 var header = (DockPanel)title.Parent!;
                 var indicator = header.Children.OfType<TextBlock>().Single(t => t != title);
-                if (reading.Refreshing ? indicator.Text != "Refresh" :
+                if (reading.Refreshing != (indicator.Foreground == Brushes.DodgerBlue) ||
                     indicator.Text?.Split(':').Length != 3 || (reading == readings[1] && !indicator.Text.Contains('d')))
                     throw new InvalidOperationException("Wrong provider refresh or countdown");
                 header.Measure(Size.Infinity);
@@ -317,7 +338,6 @@ static class Checks
             overlay.Hide();
             if (overlay.IsVisible) throw new InvalidOperationException("Quota panel did not hide");
         }
-        overlay.Close();
         var agyPrefs = new Settings { Warmups = { ["codex"] = new(false, "codex-only") } };
         readings[1].UpdatePools([new("gemini", "Gemini", 100, now + 3600)], now);
         WarmupOptions? agyRequest = null;
@@ -383,9 +403,13 @@ static class Checks
         readings[0].Refreshing = false;
         var send = controls.OfType<Button>().Single(b => Equals(b.Content, "Warm Up Now"));
         bool locked = false;
+        bool countdownValid = true;
         readings[0].WarmupChanged += () =>
         {
             dialog.UpdateState();
+            overlay.RenderData([readings[0]], prefs);
+            countdownValid &= readings[0].Warming == (Countdown().Foreground == Brushes.DarkOrange) &&
+                Countdown().Text == "05:00:00";
             if (readings[0].Warming)
                 locked = !send.IsEnabled && selectors.All(s => s.IsEnabled) &&
                     controls.OfType<ToggleSwitch>().Single().IsEnabled &&
@@ -394,6 +418,7 @@ static class Checks
         };
         readings[0].UpdatePools([new("codex/primary/5h", "5h", 100, now + 18010, 300)], now + 10);
         readings[0].UpdatePools([new("codex/primary/5h", "5h", 100, now + 18020, 300)], now + 20);
+        overlay.RenderData([readings[0]], prefs);
         foreach (var options in new WarmupOptions?[] { null, submitted })
         {
             locked = false;
@@ -402,9 +427,11 @@ static class Checks
             readings[0].SendWarmup(new TestProvider(), prefs, (_, _) => { cancel.Cancel(); return true; },
                 cancel.Token, options).GetAwaiter().GetResult();
             readings[0].WarmupChanged -= cancel.Cancel;
+            if (!countdownValid) throw new InvalidOperationException("Incorrect warm-up countdown");
             if (!locked || !send.IsEnabled || selectors.Any(s => !s.IsEnabled))
                 throw new InvalidOperationException("Warm-up controls did not lock and recover");
         }
+        overlay.Close();
         readings[0].UpdatePools([new("codex/primary/5h", "5h", 0, now + 60, 300)], now);
         dialog.UpdateState();
         if (send.IsEnabled || selectors.Any(s => !s.IsEnabled) || !controls.OfType<ToggleSwitch>().Single().IsEnabled)

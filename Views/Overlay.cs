@@ -12,7 +12,8 @@ sealed class Overlay : Window
     readonly List<(TextBlock Text, long End)> clocks = [];
     const string ResetUrl = "https://aihot.news/codex-reset";
     readonly List<(Button Link, TextBlock Text, ResetNotice Notice)> announcements = [];
-    readonly List<(TextBlock Text, Pool[] Pools, ResetNotice[] Notices)> headers = [];
+    readonly List<(TextBlock Text, Reading Reading, Pool[] Pools)> headers = [];
+    readonly Dictionary<Reading, (string? Account, long? End, long? Frozen)> countdowns = [];
     public event Action<Reading>? WarmupRequested;
     public event Action<Reading, UsagePeriod>? UsageRequested;
 
@@ -70,7 +71,11 @@ sealed class Overlay : Window
         announcements.Clear();
         foreach (var reading in readings)
         {
-            if (!reading.CliDetected) continue;
+            if (!reading.CliDetected)
+            {
+                countdowns.Remove(reading);
+                continue;
+            }
             var panel = new StackPanel { Spacing = 6 };
             AddHeader(settings, reading, panel);
             var notices = reading.ResetNotices;
@@ -150,11 +155,10 @@ sealed class Overlay : Window
             header.Children.Add(button);
         }
         header.Children.Add(title);
-        var indicator = Label(reading.Refreshing ? T("Refresh") : "", 11);
+        var indicator = Label("", 11);
         indicator.Margin = new Thickness(5, 0, 0, 0);
         header.Children.Add(indicator);
-        if (!reading.Refreshing && !reading.IsStale)
-            headers.Add((indicator, reading.Provider.CountdownPools(reading.DisplayPools), reading.ResetNotices));
+        headers.Add((indicator, reading, reading.Provider.CountdownPools(reading.DisplayPools)));
         panel.Children.Add(header);
     }
 
@@ -251,20 +255,37 @@ sealed class Overlay : Window
         return $"{T("Global reset")} · {local:MM-dd HH:mm}{suffix}";
     }
 
-    public void Tick()
+    public void Tick() => Tick(DateTimeOffset.UtcNow);
+
+    internal void Tick(DateTimeOffset utc)
     {
-        var utc = DateTimeOffset.UtcNow;
         long now = utc.ToUnixTimeSeconds();
         foreach (var (link, text, notice) in announcements)
         {
             link.IsVisible = text.IsVisible = notice.Until > utc;
             if (link.IsVisible) text.Text = NoticeText(notice, now);
         }
-        foreach (var header in headers)
+        foreach (var (text, reading, pools) in headers)
         {
-            var remaining = NextReset(header.Pools, header.Notices, now) - now
-                ?? header.Pools.Min(FrozenTime);
-            header.Text.Text = remaining is long seconds ? FormatTime(seconds) : "";
+            // Keep the same deadline across redraws, including the token scan after quota arrives.
+            if (!reading.Busy || !countdowns.TryGetValue(reading, out var clock) ||
+                clock.Account != reading.AccountKey || (clock.End ?? clock.Frozen) == null)
+            {
+                clock = reading.IsStale ? (reading.AccountKey, null, null) :
+                    (reading.AccountKey, NextReset(pools, reading.ResetNotices, now), pools.Min(FrozenTime));
+                countdowns[reading] = clock;
+            }
+            var remaining = clock.End - now ?? clock.Frozen;
+            if (remaining is long seconds)
+            {
+                text.Text = seconds <= 0 ? "00:00:00" : FormatTime(seconds);
+                if (reading.Busy)
+                {
+                    text.Foreground = reading.Warming ? Brushes.DarkOrange : Brushes.DodgerBlue;
+                    text.Opacity = now % 2 == 0 ? 1 : .55;
+                }
+            }
+            else text.Text = reading.Warming ? T("Warming up…") : reading.Refreshing ? T("Refresh") : "";
         }
         foreach (var (text, end) in clocks)
             text.Text = FormatTime(end - now);

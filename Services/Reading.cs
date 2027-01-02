@@ -28,6 +28,7 @@ sealed class Reading
     public bool WarmupBlocked => Provider is AntigravityProvider ? Pools.Any(p => p.Remaining <= 0) :
         Provider is CodexProvider && CodexPools.Exhausted(Pools);
     public bool AccountKnown => Provider is not CodexProvider || account != null;
+    internal string? AccountKey => account;
     public bool QuotaUnavailable => Provider is CodexProvider or AntigravityProvider &&
         (IsStale || !AccountKnown || DateTimeOffset.UtcNow.ToUnixTimeSeconds() - quota.ObservedAt > QuotaMaxAgeSeconds ||
          (Provider is CodexProvider ? CodexProvider.Primary(Pools) == null : Pools.Length == 0));
